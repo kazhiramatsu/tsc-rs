@@ -137,7 +137,9 @@ pub struct EmitPrintPool {
     queue: Arc<WorkQueue>,
     credits: Arc<Credits>,
     workers: Mutex<Workers>,
-    spare: usize,
+    /// Workers no owner uses: the budget's unused part, plus one for every
+    /// owner that has finished its own work ([`Self::release_owner`]).
+    spare: std::sync::atomic::AtomicUsize,
     reserved: std::sync::atomic::AtomicUsize,
     active: Arc<std::sync::atomic::AtomicUsize>,
     owners: usize,
@@ -158,11 +160,20 @@ impl EmitPrintPool {
             .store(count, std::sync::atomic::Ordering::Release);
     }
 
+    /// An owner that has finished its own work gives its worker to the
+    /// prints: a later submission may start one more print worker (within
+    /// the print limit). The fast preset's checkers take every worker while
+    /// they check, so its pool starts with no spare worker and grows so.
+    pub fn release_owner(&self) {
+        self.spare.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     fn start_workers(&self) -> bool {
         use std::sync::atomic::Ordering;
         let mut workers = self.workers.lock().expect("emit workers");
         let limit = self
             .spare
+            .load(Ordering::Acquire)
             .saturating_sub(self.reserved.load(Ordering::Acquire))
             .min(self.owners * 2)
             .min(self.print_limit)
@@ -312,11 +323,15 @@ impl Drop for EmitPrintPool {
 }
 
 impl EmitPrintPool {
+    /// A pool for `owners` within a budget of `workers`; a one-worker budget
+    /// has none. When the owners take every worker, the pool starts without
+    /// a spare one: its submissions run on their owner until an owner
+    /// releases its worker ([`Self::release_owner`]).
     pub fn for_budget(workers: usize, owners: usize, byte_limit: usize) -> Option<Self> {
-        let spare = workers.saturating_sub(owners);
-        if spare == 0 || owners == 0 {
+        if workers < 2 || owners == 0 {
             return None;
         }
+        let spare = workers.saturating_sub(owners);
         let capacity = workers + owners;
         let queue = Arc::new(WorkQueue::default());
         let pool = Self {
@@ -329,7 +344,7 @@ impl EmitPrintPool {
                 bytes: byte_limit,
             }),
             workers: Mutex::new(Workers::default()),
-            spare,
+            spare: std::sync::atomic::AtomicUsize::new(spare),
             reserved: std::sync::atomic::AtomicUsize::new(0),
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             owners,
