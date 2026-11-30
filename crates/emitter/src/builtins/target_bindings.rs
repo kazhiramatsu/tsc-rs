@@ -719,6 +719,7 @@ pub(crate) fn finalize_generated_binding_names(
         GeneratedNameReservedSetPolicy::TransformerRoot,
         None,
         None,
+        None,
     )
 }
 
@@ -760,6 +761,7 @@ fn finalize_generated_binding_names_with_policy(
     reserved_set_policy: GeneratedNameReservedSetPolicy<'_>,
     global_name_oracle: Option<&dyn GlobalNameOracle>,
     carried: Option<&CarriedGeneratedNames>,
+    collected: Option<Vec<BindingNameEvent>>,
 ) -> Result<(), TransformError> {
     // Only generated bindings receive names here; a source whose arena
     // never allocated one (and no failed print left names to continue)
@@ -767,8 +769,17 @@ fn finalize_generated_binding_names_with_policy(
     if carried.is_none() && context.arena().generated_binding_count() == 0 {
         return Ok(());
     }
-    let mut events = Vec::new();
-    collect_binding_name_events(context.arena(), source, root, true, &mut events)?;
+    // A caller that has just walked the same root (the print-time finalize)
+    // passes its events: the tree has not changed since, so a second walk
+    // would collect the same sequence.
+    let events = match collected {
+        Some(events) => events,
+        None => {
+            let mut events = Vec::new();
+            collect_binding_name_events(context.arena(), source, root, true, &mut events)?;
+            events
+        }
+    };
     if events.is_empty() {
         return Ok(());
     }
@@ -1389,6 +1400,13 @@ impl TransformationContext {
         }
 
         let reserved = ParsedSourceIdentifierNames::collect(self.arena(), source)?.0;
+        let finalized: Vec<GeneratedBindingId> = events
+            .iter()
+            .filter_map(|event| match event {
+                BindingNameEvent::Identifier { binding, .. } => Some(*binding),
+                _ => None,
+            })
+            .collect();
         finalize_generated_binding_names_with_policy(
             self,
             source,
@@ -1396,11 +1414,10 @@ impl TransformationContext {
             GeneratedNameReservedSetPolicy::PrintSource(&reserved),
             global_name_oracle,
             carried,
+            Some(events),
         )?;
-        for event in events {
-            if let BindingNameEvent::Identifier { binding, .. } = event {
-                self.record_print_finalized_generated_binding(binding);
-            }
+        for binding in finalized {
+            self.record_print_finalized_generated_binding(binding);
         }
         Ok(())
     }
