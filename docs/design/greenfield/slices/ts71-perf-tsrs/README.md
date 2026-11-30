@@ -2445,6 +2445,33 @@ hosted の rust job は初回に、tsc-rs-cli の contract test 2 件が `arena 
 - census（`census/emit-r2s`、枠 e6、5 回）：末尾 86〜209 ms のうち、owner の印字が 52〜120 ms（中央値 60 %）、変換と書き出しが 20〜65 ms。既定（pool の worker 3 本）の末尾は 20〜21 ms。
 - 次の候補（`perf/emit-fast-pool`）は 2 点：emit を終えた checker の worker を print pool に回すこと、pool に空きがある時だけ owner の印字を pool に出すこと。
 
+**結果 80（2026-11-30 夜〜12-01：preset の print pool を着地（PR #1054）；arena の予約 address を Linux の PIE の範囲の外へ（PR #1055））**
+
+**preset の print pool（PR #1054、merge `c940ab9c6`、hosted run 46445980471）。** 2 commit。
+- emit を終えた checker は自分の worker を print pool に渡す：`EmitPrintPool::for_budget` は worker が 2 つ以上なら pool を作り、予備は shard が eager emit を終えるたびに 1 増える（`release_owner`）。
+- 単位を pool に出すのは、印字の worker に空きがある時だけ（`has_room`：処理中の job が pool の走らせてよい worker 数より少ない）。空きがなければ owner が自分で印字する。
+- print limit（3 本）と 16 MiB の charge は変えない。既定（4 checker、予備 6）は同じ 3 本のまま。declaration 出力がなければ pool は作らない（前と同じ）。
+
+**枠 e7（11-30 22:12–22:16、9 round、base は `n-r1c` を 2 回）。** fp2 の壁時計（括弧内は 1 commit 目だけの fp1）：
+
+| | effect all | next all | zod all | ts all |
+|---|---|---|---|---|
+| preset | −2.89 %（fp1 −6.46） | −2.43 %（fp1 範囲内） | −4.53 %（fp1 −1.75） | 範囲内 |
+| 既定 | 範囲内 | 範囲内（fp1 は +2.04 % の外れ、1 回の遅い run） | 範囲内 | 範囲内 |
+
+- peak は高い方の base の中央値に対して最大 +2.4 MiB。
+- effect all の preset の末尾は、main 58 / 143 / 67 ms → 40 / 56 / 42 ms。
+- 前もって書いた規則（preset の effect all で counts、どこも out なし、peak +5 MiB 以内）で採用。
+
+**枠 e8（22:56–22:59、base は fp2 を 2 回）。** 自分の印字を空き判定から除く改良 fp3 は、規則を満たさず切った：preset の next all +0.91 %（out）、effect all −1.26 %（範囲内；base pair 自身が 3.11 % 離れる）。fp1 は fp2 より +2.17 % で、e7 の −6.46 % は再現しなかった（preset の effect の末尾は、declaration の重い file をどの shard が横取りするかで 86〜209 ms 揺れる）。
+
+**arena の予約 address（PR #1055、merge `0e78ded47`、hosted run 46439668513）。**
+- arena は Linux で 32 GiB を固定 address 0x6000_0000_0000（96 TiB）に `MAP_FIXED_NOREPLACE` で予約していた。mmap の乱数化が 32 bit の kernel では PIE の基底が約 85.3〜101.3 TiB に散るので、実行 file かその heap がまれにその領域を占め、CLI が最初の arena 使用で panic した（hosted の run で 3 回、毎回別の test：tsc-rs-cli の contract test、LSP の child が消えた jsdoc corpus）。
+- 予約の開始を 0x3F00_0000_0000（63 TiB）へ移した：store の予約（64 TiB）のすぐ下、Linux の bottom-up の mmap の基底（約 58.7 TiB 以下）の上、PIE の基底の下。mapping が store より下で終わることは const の assert で検査する。
+- 検査：arena と cli の test 316 件、8 案件の `--noEmit` の出力と counter 3 / 3 が main と同一。時間の枠は所有者の了承で省いた（即値 1 つの変更）。
+
+main の code は fp2 + arena の定数で、binary はまだ build していない。次の計測は main の binary を先に build してから行う。
+
 ## 構造変更の試作と評価（2026-11-07、採用なし）
 
 [下記の計画](#次のアルゴリズムデータ構造変更の計画2026-11-07) に沿って、call-scoped な object 構文共有と
