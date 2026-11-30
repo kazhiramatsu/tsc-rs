@@ -2406,6 +2406,45 @@ VS Code の 1 thread では、行を積むごとに下がる：行 1〜4 で −
 
 **同じ日の勘定の取り直し（like for like、1 thread、ours = main の binary の preset、tsrs = v7.1.0-beta.tsrs3 `--fast --singleThreaded`）。** VS Code の全体 24,047 対 24,421 M cycle（**−1.5 %**）、check 19,893 対 20,305（**−2.0 %**；11-26 は +2.4 %）、instantiation の差は +304 → +88 M；zod は全体 +1.8 %、check +0.3 %（members +75 M）。VS Code の preset の遅れ（壁時計 1.047 倍）は 1 thread の check ではなく、直列区間（read-ahead の終わりから check の開始まで 86 ms、preset の実行の 6.7 %）と並列区間にある。所有者の優先順：直列区間（配分を session の横で作る候補 A → walk の per-file の仕事を parse task へ（F9 class A）→ graph finish・publish の安全な削減）、P5 の着地のあとに並列区間の勘定を 1 回、memory の行（leaf 解放の残り、Stage 1 の header 回収）、zod の members。区切りの線は cold `--noEmit` で VS Code の preset が tsrs の 1.00 倍以下・peak 差 +100 MiB 以内（または一巡）。
 
+**結果 79（2026-11-30：emit の監査の行 R1a・R5a・R1b を着地（PR #1053）；R5b（source ごとの書き出し）は切り分けて見送り；preset の effect の末尾は print pool の不在）**
+
+**着地（PR #1053、merge `651f196fe`、hosted run 46414561668）。** 6 commit。
+- R1a：binding-name の event walk が子を vector に集めない。import call の走査と block comment の終わりの検索は memchr の memmem で行う。
+- R5a：command line の emit は source map の observation（各 map の JSON の写し）を作らない。
+- R1b：print 時の名前確定は binding event を 1 回だけ walk する。target pass の identifier census は最初の名前割り当てまで遅らせる。import / require call は module visitor が出会った所で書き換える（tsgo の `visitCallExpression` と同じ形；本文の走査と queue は削除）。
+
+検査：
+- emitter・compiler の test 738 件。
+- 8 案件の `--noEmit` 出力と counter 3 / 3 が main と同一。
+- emit は 7 案件の full の tree で、既定・preset とも tsgo と同一。
+- VS Code の JS の tree 9,244 file が main と同一。
+- 触れた conformance 229 件で差なし。
+
+hosted の rust job は初回に、tsc-rs-cli の contract test 2 件が `arena could not reserve … at 0x600000000000: File exists` で落ち、再実行で通った。arena の固定 address の予約が Linux の ASLR の配置とまれに重なったとみられ、この PR とは無関係。再発したら address を見直す小 PR を出す。main の binary は `n-r1c`（`377341df3` から build、merge と code は同じ）。
+
+**枠 e4（19:19–19:28、9 round）と e5（20:56–20:58、31 round）。** base は前の main の binary を 2 回。
+
+| | effect js | effect all | next all | ts js |
+|---|---|---|---|---|
+| 1 thread の壁時計 | −5.08 % | −3.97 % | −0.50 % | −1.86 % |
+| 1 thread の cycle | −4.68 % | −4.07 % | −0.60 % | −1.93 % |
+| preset の壁時計 | −3.33 % | −6.79 % | 範囲内 | −4.36 % |
+| 既定の壁時計 | −2.49 % | −1.62 % | −0.41 % | −1.97 % |
+| 1 thread の命令数 | −5.57 % | −4.30 % | −0.35 % | −1.46 % |
+
+- 既定の zod all は e4 で +3.14 %（二峰性の遅い山に 9 回中 5 回）と外れた。e5 で 31 回取り直すと +0.39 %（範囲内）、effect js は −2.51 %（31 回中 27 回）。
+- peak：1 thread の effect all −8.1 MiB・next all −9.4 MiB、既定 −3.5〜−8.4 MiB。既定の effect js は +0.5 MiB（e5、高い方の base の中央値に対して）。
+
+**R5b（1 thread の file sink が source ごとに書き出す）は見送り。** 1 thread の peak を 36〜44 MiB 下げるが、cycle は +0.9〜1.7 % 増える。
+- 書き出した出力の memory を最後まで持つ版（e4）も同じだけ遅かった。早期解放と再 fault の仮説は、minor fault の数でも否定された。
+- 小バッチ（e6：1 / 4 / 16 MiB）は、next all では 1 MiB で cycle が戻るが、effect all では悪化した（4 MiB で +2.0 %、9 回とも）。
+- 最後にまとめて書く場合だけ費用がない。前もって書いた規則で閉じた。
+
+**preset の effect all の末尾（E4 / R2）。** fast preset は 1 core に 1 checker（この機械で 10）なので、declaration 出力の print pool は予備が 0 で作られない。
+- すべての印字が owner の thread で直列に走る。横取りした shard の残り（1 つの順序付き job）は、他の 9 thread が終わった後に 1 本で走る。
+- census（`census/emit-r2s`、枠 e6、5 回）：末尾 86〜209 ms のうち、owner の印字が 52〜120 ms（中央値 60 %）、変換と書き出しが 20〜65 ms。既定（pool の worker 3 本）の末尾は 20〜21 ms。
+- 次の候補（`perf/emit-fast-pool`）は 2 点：emit を終えた checker の worker を print pool に回すこと、pool に空きがある時だけ owner の印字を pool に出すこと。
+
 ## 構造変更の試作と評価（2026-11-07、採用なし）
 
 [下記の計画](#次のアルゴリズムデータ構造変更の計画2026-11-07) に沿って、call-scoped な object 構文共有と
