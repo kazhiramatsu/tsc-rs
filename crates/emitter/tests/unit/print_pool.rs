@@ -78,6 +78,50 @@ fn owned_jobs_execute_on_spare_workers_and_deliver_in_owner_order() {
 }
 
 #[test]
+fn a_pool_without_a_spare_worker_prints_on_the_owner_until_an_owner_releases_one() {
+    let owner = std::thread::current().id();
+    with_print_pool(2, 2, 64, |pool| {
+        let pool = pool.unwrap();
+        let first = pool.submit(pool.acquire(), |_| std::thread::current().id());
+        let (ran_on, credit) = first.finish();
+        drop(credit);
+        assert_eq!(ran_on, owner, "no spare worker: the owner prints");
+        assert_eq!(pool.peak().workers, 0);
+        pool.release_owner();
+        let second = pool.submit(pool.acquire(), |_| std::thread::current().id());
+        let (ran_on, credit) = second.finish();
+        drop(credit);
+        assert_ne!(ran_on, owner, "a released worker prints");
+        assert_eq!(pool.peak().workers, 1);
+    });
+}
+
+#[test]
+fn a_pool_has_room_only_while_fewer_jobs_are_in_flight_than_it_may_run_workers() {
+    with_print_pool(2, 2, 64, |pool| {
+        let pool = pool.unwrap();
+        assert!(!pool.has_room(), "no spare worker yet");
+        pool.release_owner();
+        assert!(pool.has_room());
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let busy = {
+            let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+            pool.submit(pool.acquire(), move |_| {
+                started.wait();
+                release.wait();
+            })
+        };
+        started.wait();
+        assert!(!pool.has_room(), "the one worker is busy");
+        release.wait();
+        let ((), credit) = busy.finish();
+        drop(credit);
+        assert!(pool.has_room(), "the worker is free again");
+    });
+}
+
+#[test]
 fn a_worker_panic_reaches_its_owner_without_stranding_later_jobs() {
     with_print_pool(2, 1, 64, |pool| {
         let pool = pool.unwrap();

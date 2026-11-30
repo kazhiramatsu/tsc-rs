@@ -2861,16 +2861,21 @@ impl ProgramSession {
                 .map(|_| std::sync::Mutex::new(PreludeSlot::Pending))
                 .collect()
         };
-        let print_owners = if declaration_output {
-            checker_budget.checkers()
-        } else {
-            worker_budget.max_workers()
-        };
-        let mut print_pool = tsc_emitter::EmitPrintPool::for_budget(
-            worker_budget.max_workers(),
-            print_owners,
-            16 * 1024 * 1024,
-        );
+        // With declaration output the checkers own the transforms (in their
+        // resolver's order) and the pool prints beside them; a checker that
+        // has emitted its units gives its worker to the prints, so the fast
+        // preset (one checker a worker) gets print workers as its checkers
+        // finish. Without declaration output every worker emits units of
+        // its own, one a job, and no worker is spare.
+        let mut print_pool = declaration_output
+            .then(|| {
+                tsc_emitter::EmitPrintPool::for_budget(
+                    worker_budget.max_workers(),
+                    checker_budget.checkers(),
+                    16 * 1024 * 1024,
+                )
+            })
+            .flatten();
         if let Some(pool) = &mut print_pool {
             pool.set_planned_units(preflight.plan().units().len());
             pool.set_reserved_workers(if eager_emit_enabled {
@@ -3216,6 +3221,10 @@ impl ProgramSession {
                     if checking.load(Ordering::Acquire) == 0 {
                         pool_open.store(true, Ordering::Release);
                     }
+                    // Its worker is free for the other shards' prints.
+                    if let Some(pool) = &print_pool {
+                        pool.release_owner();
+                    }
                     return tsc_checker::ShardEagerState::Retained;
                 }
                 let emit_started = std::time::Instant::now();
@@ -3316,6 +3325,11 @@ impl ProgramSession {
                     }
                     (emitted, None, owns_tail)
                 });
+                // This shard's transforms are done (its emit drained its
+                // prints): its worker joins the print pool.
+                if let Some(pool) = &print_pool {
+                    pool.release_owner();
+                }
                 if owns_tail {
                     pool_open.store(true, Ordering::Release);
                 }
