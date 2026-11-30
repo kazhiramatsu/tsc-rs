@@ -633,6 +633,10 @@ struct PreparedEmitHost<'program> {
     prepared: &'program PreparedProgram,
     /// `tsc -b` lists the emitted files whatever `listEmittedFiles` says.
     collect_emitted_files: bool,
+    /// Whether the emit returns its source maps' observations
+    /// (`EmitHost::collects_source_map_observations`): a command line run
+    /// reads none of them.
+    collect_source_map_observations: bool,
     source_files: Vec<SourceFileId>,
     common_source_directory: JsString,
     symlinks: tsc_program::SymlinkFacts,
@@ -687,6 +691,7 @@ impl<'program> PreparedEmitHost<'program> {
         let mut host = Self {
             prepared,
             collect_emitted_files: false,
+            collect_source_map_observations: true,
             source_files,
             common_source_directory: prepared.current_directory().display().to_owned(),
             symlinks,
@@ -722,6 +727,12 @@ impl PreparedEmitHost<'_> {
     /// Whether the emit lists its files regardless of `listEmittedFiles`.
     fn with_collected_emitted_files(mut self, collect: bool) -> Self {
         self.collect_emitted_files = collect;
+        self
+    }
+
+    /// Whether the emit keeps an observation of every source map it writes.
+    fn with_source_map_observations(mut self, collect: bool) -> Self {
+        self.collect_source_map_observations = collect;
         self
     }
 
@@ -791,6 +802,10 @@ impl EmitHost for PreparedEmitHost<'_> {
 
     fn collects_emitted_files(&self) -> bool {
         self.collect_emitted_files || self.compiler_options().list_emitted_files == Some(true)
+    }
+
+    fn collects_source_map_observations(&self) -> bool {
+        self.collect_source_map_observations
     }
 
     fn emit_route(&self) -> EmitRouteKind {
@@ -948,6 +963,10 @@ impl EmitHost for CheckedEmitHost<'_, '_> {
 
     fn collects_emitted_files(&self) -> bool {
         self.prepared.collects_emitted_files()
+    }
+
+    fn collects_source_map_observations(&self) -> bool {
+        self.prepared.collects_source_map_observations()
     }
 
     fn take_prepared_source(&self, id: SourceFileId) -> Option<tsc_emitter::PreparedEmitSource> {
@@ -2339,6 +2358,7 @@ impl ProgramSession {
         } = self;
         let emit_host = PreparedEmitHost::new_for_route(&prepared, emit_route, &source_api_facts)?
             .with_collected_emitted_files(build_mode || testing)
+            .with_source_map_observations(false)
             .with_tracing(tracing.clone());
         if forced_declarations {
             tsc_emitter::validate_forced_declaration_request(&emit_host)
@@ -2688,6 +2708,7 @@ impl ProgramSession {
         let setup_started = std::time::Instant::now();
         let emit_host = PreparedEmitHost::new_for_route(&prepared, emit_route, &source_api_facts)?
             .with_collected_emitted_files(build_mode || testing)
+            .with_source_map_observations(false)
             .with_tracing(tracing.clone());
         validate_emit_request(&emit_host).map_err(DriverError::Emit)?;
         tsc_types::trace::mark("emit: host and request validation", setup_started);
