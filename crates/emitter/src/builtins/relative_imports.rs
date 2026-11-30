@@ -23,12 +23,15 @@ impl ImportCallRewrites {
         let source = arena.source(root.source())?.syntax();
         let javascript = arena.node(root)?.flags & NodeFlags::JAVA_SCRIPT_FILE.bits() != 0;
         // These are the source scanner's candidate positions, not call
-        // recognition: every hit must resolve to a qualifying AST node.
-        let mut positions = source
-            .text()
-            .match_indices("import")
-            .chain(source.text().match_indices("require"))
-            .map(|(start, spelling)| start + spelling.len())
+        // recognition: every hit must resolve to a qualifying AST node. The
+        // byte searcher finds the same non-overlapping leftmost matches as
+        // `str::match_indices`, at the same byte offsets.
+        let text = source.text().as_bytes();
+        let mut positions = memchr::memmem::find_iter(text, b"import")
+            .map(|start| start + b"import".len())
+            .chain(
+                memchr::memmem::find_iter(text, b"require").map(|start| start + b"require".len()),
+            )
             .collect::<Vec<_>>();
         positions.sort_unstable();
         for position in positions {
