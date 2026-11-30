@@ -1272,8 +1272,12 @@ impl<'a> PlannedUnitEmitter<'a> {
             .map(JsStr::to_owned);
 
         let mut legacy_parameter_map_names = Vec::new();
+        // A unit takes a credit (and may print on a worker) only when a
+        // print worker is free; otherwise its owner prints it, as without a
+        // pool, instead of preparing an owned print to queue behind others.
         let unit_credit = self
             .print_pool
+            .filter(|pool| pool.has_room())
             .map(crate::print_pool::EmitPrintPool::acquire);
         if let Some(javascript_path) = javascript_path.as_ref().map(JsString::as_js) {
             if preflight.is_emit_blocked(host, javascript_path) {

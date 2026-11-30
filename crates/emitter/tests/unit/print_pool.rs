@@ -97,6 +97,31 @@ fn a_pool_without_a_spare_worker_prints_on_the_owner_until_an_owner_releases_one
 }
 
 #[test]
+fn a_pool_has_room_only_while_fewer_jobs_are_in_flight_than_it_may_run_workers() {
+    with_print_pool(2, 2, 64, |pool| {
+        let pool = pool.unwrap();
+        assert!(!pool.has_room(), "no spare worker yet");
+        pool.release_owner();
+        assert!(pool.has_room());
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let busy = {
+            let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+            pool.submit(pool.acquire(), move |_| {
+                started.wait();
+                release.wait();
+            })
+        };
+        started.wait();
+        assert!(!pool.has_room(), "the one worker is busy");
+        release.wait();
+        let ((), credit) = busy.finish();
+        drop(credit);
+        assert!(pool.has_room(), "the worker is free again");
+    });
+}
+
+#[test]
 fn a_worker_panic_reaches_its_owner_without_stranding_later_jobs() {
     with_print_pool(2, 1, 64, |pool| {
         let pool = pool.unwrap();

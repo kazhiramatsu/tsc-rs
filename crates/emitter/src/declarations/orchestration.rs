@@ -459,7 +459,7 @@ pub(crate) fn prepare_declaration_unit(
     };
     // Preserve the original charge: retiring buffers must not admit additional
     // simultaneous inputs. Unknown hooks keep their transform inputs in place.
-    let bytes = if pool.is_some() && result.has_inert_print_hooks() {
+    let bytes = if pool.is_some() && credit.is_some() && result.has_inert_print_hooks() {
         // Builder handles and tracking facts have no remaining print reader.
         drop(result.arena_mut()?.take_node_builder_cache());
         result

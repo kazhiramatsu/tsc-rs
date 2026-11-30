@@ -168,16 +168,28 @@ impl EmitPrintPool {
         self.spare.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    fn start_workers(&self) -> bool {
+    /// How many print workers the pool may run now.
+    fn worker_limit(&self) -> usize {
         use std::sync::atomic::Ordering;
-        let mut workers = self.workers.lock().expect("emit workers");
-        let limit = self
-            .spare
+        self.spare
             .load(Ordering::Acquire)
             .saturating_sub(self.reserved.load(Ordering::Acquire))
             .min(self.owners * 2)
             .min(self.print_limit)
-            .min(self.active.load(Ordering::Acquire));
+    }
+
+    /// Whether a unit prepared now would find a print worker free: fewer
+    /// jobs are in flight than the pool may run workers. An owner whose unit
+    /// would only wait in the queue (every worker busy, or none allowed yet)
+    /// prints it itself, without preparing the owned print.
+    pub(crate) fn has_room(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire) < self.worker_limit()
+    }
+
+    fn start_workers(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut workers = self.workers.lock().expect("emit workers");
+        let limit = self.worker_limit().min(self.active.load(Ordering::Acquire));
         while workers.handles.len() < limit && !workers.refused {
             let queue = Arc::clone(&self.queue);
             let failure = Arc::clone(&self.start_failure);
