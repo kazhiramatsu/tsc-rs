@@ -41,7 +41,9 @@ pub fn declaration_map_recording_inputs_for(
 pub struct DeclarationMapEmit {
     pub map: EmitArtifact,
     pub declaration: EmitArtifact,
-    pub observation: SourceMapObservation,
+    /// `None` when the lane's host does not collect observations
+    /// ([`MapLaneInputs::observes_source_maps`]).
+    pub observation: Option<SourceMapObservation>,
 }
 
 /// Complete the shared printSourceFileOrBundle map branch after declaration
@@ -89,11 +91,13 @@ fn finish_declaration_map_for_output(
         EmitContractViolation::SourceMapRecordingUnavailable,
     ))?;
     let map_json = generator.to_json_string();
-    let observation = SourceMapObservation::new(
-        declaration_path.to_owned(),
-        generator.raw_sources().to_vec(),
-        map_json.clone().into_boxed_str(),
-    );
+    let observation = lane.observes_source_maps.then(|| {
+        SourceMapObservation::new(
+            declaration_path.to_owned(),
+            generator.raw_sources().to_vec(),
+            map_json.clone().into_boxed_str(),
+        )
+    });
     let url = crate::execute::source_mapping_url_for_output(
         lane,
         &map_options(options),

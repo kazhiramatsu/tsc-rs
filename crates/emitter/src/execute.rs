@@ -394,6 +394,9 @@ pub struct MapLaneInputs {
     pub common_source_directory: JsString,
     pub current_directory: JsString,
     pub use_case_sensitive_source_keys: bool,
+    /// [`EmitHost::collects_source_map_observations`]: whether a finished map
+    /// leaves its observation for the emit's result.
+    pub observes_source_maps: bool,
 }
 
 pub(crate) fn map_lane_inputs(host: &dyn EmitHost) -> MapLaneInputs {
@@ -403,6 +406,7 @@ pub(crate) fn map_lane_inputs(host: &dyn EmitHost) -> MapLaneInputs {
         ),
         current_directory: normalized_display(host.current_directory()),
         use_case_sensitive_source_keys: host.use_case_sensitive_file_names(),
+        observes_source_maps: host.collects_source_map_observations(),
     }
 }
 
@@ -843,10 +847,12 @@ pub fn begin_emit_files(
     // the single-resolver execution validated them.
     new_line_kind(options)?;
     // sourceMapDataList is allocated iff a map option is on (116532):
-    // `sourceMap || inlineSourceMap || getAreDeclarationMapsEnabled(options)`.
-    let map_options_enabled = javascript_map_options_enabled(options)
+    // `sourceMap || inlineSourceMap || getAreDeclarationMapsEnabled(options)`,
+    // and only for a caller that collects the observations.
+    let map_options_enabled = (javascript_map_options_enabled(options)
         || (options.declaration_map == Some(true)
-            && (options.declaration == Some(true) || options.composite == Some(true)));
+            && (options.declaration == Some(true) || options.composite == Some(true))))
+        && host.collects_source_map_observations();
     Ok(EmitFilesStart::Ready(EmitFilesSession {
         emitted_files_enabled,
         map_options_enabled,
@@ -1421,6 +1427,9 @@ struct JavaScriptPrintInputs<'a> {
     source_files: Vec<JsString>,
     recording: Option<SourceMapRecordingInputs>,
     mapping_url: Option<MappingUrl>,
+    /// Whether the map leaves an observation for the emit's result
+    /// ([`EmitHost::collects_source_map_observations`]).
+    observes_map: bool,
     new_line: NewLineKind,
     emit_bom: bool,
     transform_diagnostics: DiagnosticList,
@@ -1436,6 +1445,7 @@ impl JavaScriptPrintInputs<'_> {
             source_files: self.source_files,
             recording: self.recording,
             mapping_url: self.mapping_url,
+            observes_map: self.observes_map,
             new_line: self.new_line,
             emit_bom: self.emit_bom,
             transform_diagnostics: self.transform_diagnostics,
@@ -1662,6 +1672,7 @@ fn emit_javascript_unit(
         source_files,
         recording: recording_inputs,
         mapping_url,
+        observes_map: host.collects_source_map_observations(),
         new_line,
         emit_bom: options.emit_bom == Some(true),
         transform_diagnostics,
@@ -1723,6 +1734,7 @@ fn print_prepared_javascript(
         source_files,
         recording,
         mapping_url,
+        observes_map,
         new_line,
         emit_bom,
         transform_diagnostics,
@@ -1761,11 +1773,13 @@ fn print_prepared_javascript(
             EmitContractViolation::SourceMapRecordingUnavailable,
         ))?;
         let map_json = generator.to_json_string();
-        products.map_observations.push(SourceMapObservation::new(
-            path.as_js().to_owned(),
-            generator.raw_sources().to_vec(),
-            map_json.clone().into_boxed_str(),
-        ));
+        if observes_map {
+            products.map_observations.push(SourceMapObservation::new(
+                path.as_js().to_owned(),
+                generator.raw_sources().to_vec(),
+                map_json.clone().into_boxed_str(),
+            ));
+        }
         let url = match mapping_url {
             MappingUrl::Inline => format!(
                 "data:application/json;base64,{}",
@@ -2152,7 +2166,8 @@ pub fn emit_forced_javascript(
     finish_emit_files(
         EmitFilesSession {
             emitted_files_enabled: host.collects_emitted_files(),
-            map_options_enabled: javascript_map_options_enabled(host.compiler_options()),
+            map_options_enabled: javascript_map_options_enabled(host.compiler_options())
+                && host.collects_source_map_observations(),
         },
         emissions,
         sink,

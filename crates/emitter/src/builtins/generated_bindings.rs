@@ -100,6 +100,13 @@ impl GeneratedBindingScopes {
         }
     }
 
+    /// Installs the source's names once they are known (a target pass collects
+    /// them only when it is about to allocate its first binding); the census is
+    /// read only when a candidate name is tested.
+    pub(super) fn set_reserved_source_names(&mut self, names: UsedNames) {
+        self.reserved_source_names = names;
+    }
+
     /// Seeds tsc's `generatedNames` with the names of the earlier sources of
     /// a bundle (`writeBundle` resets the set once after the whole bundle,
     /// `_tsc.js:117058-117071`).

@@ -899,6 +899,7 @@ dependencies = [
 name = "tsc-rs-emitter"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "rustc-hash",
  "serde_json",
  "tsc-rs-binder",

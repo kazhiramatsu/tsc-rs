@@ -136,6 +136,14 @@ pub trait EmitHost {
     fn collects_emitted_files(&self) -> bool {
         self.compiler_options().list_emitted_files == Some(true)
     }
+    /// Whether the emit returns an observation of every source map it writes
+    /// (tsc `EmitResult.sourceMaps`, each with a copy of the map's JSON) for a
+    /// caller that reads them, such as a harness comparing maps. A command
+    /// line emit reads none: its host says no, and the copies are not made or
+    /// kept until the emit ends.
+    fn collects_source_map_observations(&self) -> bool {
+        true
+    }
     /// Which public entry produced this emit request. The ordinary Program
     /// route is the default; the H2.8c research adapters override it to admit
     /// the no-check / transpile-forced options.

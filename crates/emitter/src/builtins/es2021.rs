@@ -297,6 +297,16 @@ struct TargetVisitor<'context> {
     nodes: NodeMemo<Option<NodeId>>,
     arrays: ArrayMemo<Option<NodeArrayId>>,
     generated_bindings: GeneratedBindingScopes,
+    /// The root whose untagged identifier texts seed `generated_bindings`,
+    /// until the first allocation reads them: a pass that rewrites only
+    /// without temps never walks the tree. The walk reads the identifiers
+    /// reachable from this root and their generated-binding marks; the visit
+    /// before the first allocation only appends nodes, so a late walk sees
+    /// what an eager one would have.
+    pending_census: Option<TransformNode>,
+    /// Debug builds: the eager census, compared with the late one.
+    #[cfg(debug_assertions)]
+    eager_census: Option<rustc_hash::FxHashSet<String>>,
     /// The hoisted declarations of nullish-coalescing temps. tsgo lowers
     /// `??` and optional chains in separate transformers (estransforms/
     /// definitions.go:16), so each scope declares the two sets in separate
@@ -315,22 +325,31 @@ impl<'context> TargetVisitor<'context> {
         let arrays = array_memo(context.arena(), source);
         // A root without the pass's feature maps to itself at once (`visit`
         // gates on the same flag), so no binding is ever allocated against
-        // the census: the source is not scanned for it.
-        let reserved = if context.arena().transform_flags_complete(root)
+        // the census: the source is not scanned for it. Otherwise the census
+        // is taken when the first binding is allocated.
+        let pending_census = (!(context.arena().transform_flags_complete(root)
             && !context
                 .arena()
                 .transform_flags(root)
-                .contains(pass.feature_flag())
-        {
-            Default::default()
-        } else {
-            collect_untagged_identifier_texts(context.arena(), source, root)?.into()
+                .contains(pass.feature_flag())))
+        .then_some(root);
+        #[cfg(debug_assertions)]
+        let eager_census = match pending_census {
+            Some(root) => Some(collect_untagged_identifier_texts(
+                context.arena(),
+                source,
+                root,
+            )?),
+            None => None,
         };
         Ok(Self {
             generated_bindings: GeneratedBindingScopes::new(
-                reserved,
+                Default::default(),
                 AncestorBindingPolicy::AllowShadow,
             ),
+            pending_census,
+            #[cfg(debug_assertions)]
+            eager_census,
             context,
             source,
             pass,
@@ -1930,7 +1949,25 @@ impl<'context> TargetVisitor<'context> {
         Ok(Some(updated.array()))
     }
 
+    /// Seeds the binding scopes with the source's names before the pass's
+    /// first allocation (see `pending_census`).
+    fn take_census(&mut self) -> Result<(), TransformError> {
+        if let Some(root) = self.pending_census.take() {
+            let names = collect_untagged_identifier_texts(self.context.arena(), self.source, root)?;
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(
+                self.eager_census.take().as_ref(),
+                Some(&names),
+                "the late identifier census differs from the eager one"
+            );
+            self.generated_bindings
+                .set_reserved_source_names(names.into());
+        }
+        Ok(())
+    }
+
     fn allocate_hoisted_temp(&mut self) -> Result<TargetBinding, TransformError> {
+        self.take_census()?;
         let binding =
             TargetBinding::allocate(self.context, self.generated_bindings.allocate_temp())?;
         let declaration = self.create_generated_identifier(&binding)?;
@@ -1939,6 +1976,7 @@ impl<'context> TargetVisitor<'context> {
     }
 
     fn allocate_hoisted_nullish_temp(&mut self) -> Result<TargetBinding, TransformError> {
+        self.take_census()?;
         let binding =
             TargetBinding::allocate(self.context, self.generated_bindings.allocate_temp())?;
         let declaration = self.create_generated_identifier(&binding)?;
@@ -1948,6 +1986,7 @@ impl<'context> TargetVisitor<'context> {
     }
 
     fn allocate_local_binding(&mut self) -> Result<TargetBinding, TransformError> {
+        self.take_census()?;
         TargetBinding::allocate(self.context, self.generated_bindings.allocate_local_temp())
     }
 

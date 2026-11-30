@@ -1,144 +1,66 @@
 //! Source-owned import/require rewrite selection shared by module transforms.
 
-use std::collections::VecDeque;
-
 use super::*;
 
-/// The ordered identity queue belongs to one module-transform instance. An
-/// unvisited nested call remains at the head, including across source roots.
-#[derive(Default)]
-pub(super) struct ImportCallRewrites {
-    pending: VecDeque<TransformNode>,
-}
-
-impl ImportCallRewrites {
-    /// tsc-port: forEachDynamicImportOrRequireCall @6.0.3
-    /// tsc-hash: 18fad0df970874a5281d71546ad89276245efc168a40dc588e26ae3fee67a42d
-    /// tsc-span: _tsc.js:20016-20039
-    pub(super) fn append(
-        &mut self,
-        arena: &TransformArena,
-        root: TransformNode,
-    ) -> Result<(), TransformError> {
-        let source = arena.source(root.source())?.syntax();
-        let javascript = arena.node(root)?.flags & NodeFlags::JAVA_SCRIPT_FILE.bits() != 0;
-        // These are the source scanner's candidate positions, not call
-        // recognition: every hit must resolve to a qualifying AST node.
-        let mut positions = source
-            .text()
-            .match_indices("import")
-            .chain(source.text().match_indices("require"))
-            .map(|(start, spelling)| start + spelling.len())
-            .collect::<Vec<_>>();
-        positions.sort_unstable();
-        for position in positions {
-            let node = node_at_position(arena, root, position)?;
-            let Some(call) = arena.node(node)?.as_call_expression() else {
-                continue;
-            };
-            let Some(callee) = call
-                .expression
-                .and_then(|id| arena.node_ref(root.source(), id))
-            else {
-                continue;
-            };
-            let arguments = node_array_nodes(arena, root.source(), call.arguments)?;
-            let Some(first) = arguments.first() else {
-                continue;
-            };
-            let callee = arena.node(callee)?;
-            // isRequireCall (_tsc.js:14901-14914) is syntactic even when a
-            // local declaration shadows require. TypeScript files are excluded.
-            let require = javascript
-                && arguments.len() == 1
-                && matches!(callee.data(), NodeData::Identifier(name) if name.escaped_text == "require");
-            // tsgo IsImportCall: `import(...)`, `import.defer(...)` or
-            // `import.source(...)`.
-            if !require
-                && callee.kind != SyntaxKind::ImportKeyword
-                && !call.expression.is_some_and(|callee| {
-                    tsc_syntax::utilities::is_import_phase_meta_property(&source.arena, callee)
-                })
-            {
-                continue;
-            }
-            let literal = match arena.node(*first)?.data() {
-                NodeData::StringLiteral(data) => Some(arena.text_js(first.source(), data.text)?),
-                NodeData::NoSubstitutionTemplateLiteral(data) => {
-                    Some(arena.text_js(first.source(), data.text)?)
-                }
-                _ => None,
-            };
-            if literal.is_none_or(|text| rewrite_relative_module_specifier(text).is_some()) {
-                self.pending.push_back(node);
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether no import or require call is left to rewrite.
-    pub(super) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    pub(super) fn take(&mut self, node: TransformNode) -> bool {
-        if self.pending.front() != Some(&node) {
-            return false;
-        }
-        self.pending.pop_front();
-        true
-    }
-}
-
-/// tsc-port: getNodeAtPosition @6.0.3
-/// tsc-hash: fc5235720fccffb0238b56e00eae48c726391a7ce760c4560b6ccdf11c4f393c
-/// tsc-span: _tsc.js:20040-20055
-fn node_at_position(
+/// Whether `root` is a JavaScript source: its `require` calls are rewritten
+/// too (tsgo `IsInJSFile`).
+pub(super) fn is_javascript_root(
     arena: &TransformArena,
-    mut current: TransformNode,
-    position: usize,
-) -> Result<TransformNode, TransformError> {
-    let syntax = arena.source(current.source())?.syntax();
-    loop {
-        let mut containing = None;
-        for_each_child(&syntax.arena, arena.node(current)?, |child| {
-            let record = syntax.arena.node(child);
-            // Raw synthetic positions represent tsc's -1, including nodes
-            // with only one synthesized endpoint.
-            let pos = if record.pos == u32::MAX {
-                -1
-            } else {
-                i64::from(record.pos)
-            };
-            let end = if record.end == u32::MAX {
-                -1
-            } else {
-                i64::from(record.end)
-            };
-            let position = position as i64;
-            if pos <= position
-                && (position < end || position == end && record.kind == SyntaxKind::EndOfFileToken)
-            {
-                containing = Some(child);
-                true
-            } else {
-                false
-            }
-        });
-        let Some(child) = containing else {
-            return Ok(current);
-        };
-        let child = arena
-            .node_ref(current.source(), child)
-            .ok_or(TransformError::UnknownNode(TransformNode::new(
-                current.source(),
-                child,
-            )))?;
-        if arena.node(child)?.kind == SyntaxKind::MetaProperty {
-            return Ok(current);
-        }
-        current = child;
+    root: TransformNode,
+) -> Result<bool, TransformError> {
+    Ok(arena.node(root)?.flags & NodeFlags::JAVA_SCRIPT_FILE.bits() != 0)
+}
+
+/// tsgo `visitCallExpression` under rewriteRelativeImportExtensions
+/// (transformers/moduletransforms/esmodule.go, commonjsmodule.go): the call
+/// the visitor has reached is rewritten when it is an import call with an
+/// argument or, in a JavaScript file, a `require` call with one argument
+/// (`IsImportCall(node) && len(args) > 0 || IsInJSFile(node) &&
+/// IsRequireCall(node, false)`). A string-literal specifier that is not
+/// relative stays as it is, so such a call is left untouched.
+pub(super) fn rewrites_call(
+    arena: &TransformArena,
+    node: TransformNode,
+    javascript: bool,
+) -> Result<bool, TransformError> {
+    let Some(call) = arena.node(node)?.as_call_expression() else {
+        return Ok(false);
+    };
+    let source = arena.source(node.source())?.syntax();
+    let Some(callee) = call
+        .expression
+        .and_then(|id| arena.node_ref(node.source(), id))
+    else {
+        return Ok(false);
+    };
+    let arguments = node_array_nodes(arena, node.source(), call.arguments)?;
+    let Some(first) = arguments.first() else {
+        return Ok(false);
+    };
+    let callee = arena.node(callee)?;
+    // isRequireCall is syntactic even when a local declaration shadows
+    // require. TypeScript files are excluded.
+    let require = javascript
+        && arguments.len() == 1
+        && matches!(callee.data(), NodeData::Identifier(name) if name.escaped_text == "require");
+    // tsgo IsImportCall: `import(...)`, `import.defer(...)` or
+    // `import.source(...)`.
+    if !require
+        && callee.kind != SyntaxKind::ImportKeyword
+        && !call.expression.is_some_and(|callee| {
+            tsc_syntax::utilities::is_import_phase_meta_property(&source.arena, callee)
+        })
+    {
+        return Ok(false);
     }
+    let literal = match arena.node(*first)?.data() {
+        NodeData::StringLiteral(data) => Some(arena.text_js(first.source(), data.text)?),
+        NodeData::NoSubstitutionTemplateLiteral(data) => {
+            Some(arena.text_js(first.source(), data.text)?)
+        }
+        _ => None,
+    };
+    Ok(literal.is_none_or(|text| rewrite_relative_module_specifier(text).is_some()))
 }
 
 /// tsc-port: rewriteModuleSpecifier @6.0.3

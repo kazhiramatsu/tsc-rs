@@ -10,7 +10,7 @@ use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use tsc_syntax::{for_each_child, NodeData, NodeId, SyntaxKind};
+use tsc_syntax::{for_each_child, Node, NodeData, NodeId, SyntaxKind};
 
 use crate::{
     session::IdentifierCensusSnapshot,
@@ -719,6 +719,7 @@ pub(crate) fn finalize_generated_binding_names(
         GeneratedNameReservedSetPolicy::TransformerRoot,
         None,
         None,
+        None,
     )
 }
 
@@ -760,6 +761,7 @@ fn finalize_generated_binding_names_with_policy(
     reserved_set_policy: GeneratedNameReservedSetPolicy<'_>,
     global_name_oracle: Option<&dyn GlobalNameOracle>,
     carried: Option<&CarriedGeneratedNames>,
+    collected: Option<Vec<BindingNameEvent>>,
 ) -> Result<(), TransformError> {
     // Only generated bindings receive names here; a source whose arena
     // never allocated one (and no failed print left names to continue)
@@ -767,8 +769,17 @@ fn finalize_generated_binding_names_with_policy(
     if carried.is_none() && context.arena().generated_binding_count() == 0 {
         return Ok(());
     }
-    let mut events = Vec::new();
-    collect_binding_name_events(context.arena(), source, root, true, &mut events)?;
+    // A caller that has just walked the same root (the print-time finalize)
+    // passes its events: the tree has not changed since, so a second walk
+    // would collect the same sequence.
+    let events = match collected {
+        Some(events) => events,
+        None => {
+            let mut events = Vec::new();
+            collect_binding_name_events(context.arena(), source, root, true, &mut events)?;
+            events
+        }
+    };
     if events.is_empty() {
         return Ok(());
     }
@@ -1389,6 +1400,13 @@ impl TransformationContext {
         }
 
         let reserved = ParsedSourceIdentifierNames::collect(self.arena(), source)?.0;
+        let finalized: Vec<GeneratedBindingId> = events
+            .iter()
+            .filter_map(|event| match event {
+                BindingNameEvent::Identifier { binding, .. } => Some(*binding),
+                _ => None,
+            })
+            .collect();
         finalize_generated_binding_names_with_policy(
             self,
             source,
@@ -1396,11 +1414,10 @@ impl TransformationContext {
             GeneratedNameReservedSetPolicy::PrintSource(&reserved),
             global_name_oracle,
             carried,
+            Some(events),
         )?;
-        for event in events {
-            if let BindingNameEvent::Identifier { binding, .. } = event {
-                self.record_print_finalized_generated_binding(binding);
-            }
+        for binding in finalized {
+            self.record_print_finalized_generated_binding(binding);
         }
         Ok(())
     }
@@ -1464,49 +1481,28 @@ fn collect_binding_name_events(
             NodeData::SetAccessor(data) => data.body,
             _ => None,
         };
-        let syntax = arena.source(source)?.syntax();
-        let mut surface = Vec::new();
-        let mut scoped = Vec::new();
-        for_each_child(&syntax.arena, record, |child| {
-            let child_node = TransformNode::new(source, child);
-            if Some(child) == body
+        let scoped = |child: NodeId| {
+            Some(child) == body
                 || arena
-                    .node(child_node)
+                    .node(TransformNode::new(source, child))
                     .is_ok_and(|record| record.kind == SyntaxKind::Parameter)
-            {
-                scoped.push(child);
-            } else {
-                surface.push(child);
+        };
+        visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            if scoped(child.node()) {
+                return Ok(());
             }
-            false
-        });
-        for child in surface {
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
+            collect_binding_name_events(arena, source, child, false, events)
+        })?;
         events.push(BindingNameEvent::EnterNamingMoment);
-        for child in scoped {
-            if Some(child) == body {
-                collect_function_body_declaration_name_events(
-                    arena,
-                    source,
-                    TransformNode::new(source, child),
-                    events,
-                )?;
+        visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            if !scoped(child.node()) {
+                return Ok(());
             }
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
+            if Some(child.node()) == body {
+                collect_function_body_declaration_name_events(arena, source, child, events)?;
+            }
+            collect_binding_name_events(arena, source, child, false, events)
+        })?;
         events.push(BindingNameEvent::ExitNamingMoment);
         return Ok(());
     }
@@ -1526,51 +1522,30 @@ fn collect_binding_name_events(
             NodeData::SetAccessor(data) => data.body,
             _ => None,
         };
-        let syntax = arena.source(source)?.syntax();
-        let mut surface = Vec::new();
-        let mut scoped = Vec::new();
-        for_each_child(&syntax.arena, record, |child| {
-            let child_node = TransformNode::new(source, child);
-            if Some(child) == body
+        let scoped = |child: NodeId| {
+            Some(child) == body
                 || arena
-                    .node(child_node)
+                    .node(TransformNode::new(source, child))
                     .is_ok_and(|record| record.kind == SyntaxKind::Parameter)
-            {
-                scoped.push(child);
-            } else {
-                surface.push(child);
+        };
+        visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            if scoped(child.node()) {
+                return Ok(());
             }
-            false
-        });
-        for child in surface {
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
+            collect_binding_name_events(arena, source, child, false, events)
+        })?;
         events.push(BindingNameEvent::EnterScope(
             GeneratedBindingOwner::FunctionBody,
         ));
-        for child in scoped {
-            if Some(child) == body {
-                collect_function_body_declaration_name_events(
-                    arena,
-                    source,
-                    TransformNode::new(source, child),
-                    events,
-                )?;
+        visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            if !scoped(child.node()) {
+                return Ok(());
             }
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
+            if Some(child.node()) == body {
+                collect_function_body_declaration_name_events(arena, source, child, events)?;
+            }
+            collect_binding_name_events(arena, source, child, false, events)
+        })?;
         events.push(BindingNameEvent::ExitScope);
         return Ok(());
     }
@@ -1580,38 +1555,21 @@ fn collect_binding_name_events(
             NodeData::ClassStaticBlockDeclaration(data) => data.body,
             _ => None,
         };
-        let syntax = arena.source(source)?.syntax();
-        let mut surface = Vec::new();
-        let mut scoped = Vec::new();
-        for_each_child(&syntax.arena, record, |child| {
-            if Some(child) == body {
-                scoped.push(child);
-            } else {
-                surface.push(child);
+        visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            if Some(child.node()) == body {
+                return Ok(());
             }
-            false
-        });
-        for child in surface {
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
+            collect_binding_name_events(arena, source, child, false, events)
+        })?;
         events.push(BindingNameEvent::EnterScope(
             GeneratedBindingOwner::StaticEvaluation,
         ));
-        for child in scoped {
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
+        visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            if Some(child.node()) != body {
+                return Ok(());
+            }
+            collect_binding_name_events(arena, source, child, false, events)
+        })?;
         events.push(BindingNameEvent::ExitScope);
         return Ok(());
     }
@@ -1630,22 +1588,9 @@ fn collect_binding_name_events(
     // pushes no name-generation scope, so temps continue across namespaces.
     if !scope_root && record.kind == SyntaxKind::ModuleBlock {
         collect_function_body_declaration_name_events(arena, source, node, events)?;
-        let syntax = arena.source(source)?.syntax();
-        let mut children = Vec::new();
-        for_each_child(&syntax.arena, record, |child| {
-            children.push(child);
-            false
+        return visit_child_binding_name_events(arena, source, record, events, |child, events| {
+            collect_binding_name_events(arena, source, child, false, events)
         });
-        for child in children {
-            collect_binding_name_events(
-                arena,
-                source,
-                TransformNode::new(source, child),
-                false,
-                events,
-            )?;
-        }
-        return Ok(());
     }
     if let Some(binding) = arena
         .metadata(node)
@@ -1723,22 +1668,34 @@ fn collect_binding_name_events(
             print_order,
         });
     }
+    visit_child_binding_name_events(arena, source, record, events, |child, events| {
+        collect_binding_name_events(arena, source, child, false, events)
+    })
+}
+
+/// Runs `visit` on `record`'s children in `for_each_child` order, straight from
+/// the traversal: the event walks visit every synthesized node, and collecting
+/// each node's children into a vector first cost an allocation a node. The
+/// first error stops the walk and is returned, as the collected loops did.
+fn visit_child_binding_name_events(
+    arena: &TransformArena,
+    source: TransformSourceId,
+    record: &Node,
+    events: &mut Vec<BindingNameEvent>,
+    mut visit: impl FnMut(TransformNode, &mut Vec<BindingNameEvent>) -> Result<(), TransformError>,
+) -> Result<(), TransformError> {
     let syntax = arena.source(source)?.syntax();
-    let mut children = Vec::new();
+    let mut failure = None;
     for_each_child(&syntax.arena, record, |child| {
-        children.push(child);
-        false
+        match visit(TransformNode::new(source, child), events) {
+            Ok(()) => false,
+            Err(error) => {
+                failure = Some(error);
+                true
+            }
+        }
     });
-    for child in children {
-        collect_binding_name_events(
-            arena,
-            source,
-            TransformNode::new(source, child),
-            false,
-            events,
-        )?;
-    }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 /// SourceFile, ModuleBlock and `emitBlockFunctionBody` generate declaration
@@ -1759,8 +1716,10 @@ fn collect_function_body_declaration_name_events(
         return Ok(());
     }
     let record = arena.node(node)?;
-    let mut children = Vec::new();
-    let mut arrays = Vec::new();
+    // At most three child slots and one list a node: fixed slots, not two
+    // vectors a visited node.
+    let mut children = [None; 3];
+    let mut array = None;
     match record.data() {
         NodeData::Identifier(_) => {
             if arena.metadata(node).is_some_and(|metadata| {
@@ -1770,48 +1729,41 @@ fn collect_function_body_declaration_name_events(
                 collect_binding_name_events(arena, source, node, false, events)?;
             }
         }
-        NodeData::SourceFile(data) => arrays.extend(data.statements),
-        NodeData::ModuleBlock(data) => arrays.extend(data.statements),
-        NodeData::Block(data) => arrays.extend(data.statements),
-        NodeData::LabeledStatement(data) => children.extend(data.statement),
-        NodeData::WithStatement(data) => children.extend(data.statement),
-        NodeData::DoStatement(data) => children.extend(data.statement),
-        NodeData::WhileStatement(data) => children.extend(data.statement),
+        NodeData::SourceFile(data) => array = data.statements,
+        NodeData::ModuleBlock(data) => array = data.statements,
+        NodeData::Block(data) => array = data.statements,
+        NodeData::LabeledStatement(data) => children[0] = data.statement,
+        NodeData::WithStatement(data) => children[0] = data.statement,
+        NodeData::DoStatement(data) => children[0] = data.statement,
+        NodeData::WhileStatement(data) => children[0] = data.statement,
         NodeData::IfStatement(data) => {
-            children.extend(data.then_statement);
-            children.extend(data.else_statement);
+            children = [data.then_statement, data.else_statement, None];
         }
         NodeData::ForStatement(data) => {
-            children.extend(data.initializer);
-            children.extend(data.statement);
+            children = [data.initializer, data.statement, None];
         }
         NodeData::ForInStatement(data) => {
-            children.extend(data.initializer);
-            children.extend(data.statement);
+            children = [data.initializer, data.statement, None];
         }
         NodeData::ForOfStatement(data) => {
-            children.extend(data.initializer);
-            children.extend(data.statement);
+            children = [data.initializer, data.statement, None];
         }
-        NodeData::SwitchStatement(data) => children.extend(data.case_block),
-        NodeData::CaseBlock(data) => arrays.extend(data.clauses),
-        NodeData::CaseClause(data) => arrays.extend(data.statements),
-        NodeData::DefaultClause(data) => arrays.extend(data.statements),
+        NodeData::SwitchStatement(data) => children[0] = data.case_block,
+        NodeData::CaseBlock(data) => array = data.clauses,
+        NodeData::CaseClause(data) => array = data.statements,
+        NodeData::DefaultClause(data) => array = data.statements,
         NodeData::TryStatement(data) => {
-            children.extend(data.try_block);
-            children.extend(data.catch_clause);
-            children.extend(data.finally_block);
+            children = [data.try_block, data.catch_clause, data.finally_block];
         }
         NodeData::CatchClause(data) => {
-            children.extend(data.variable_declaration);
-            children.extend(data.block);
+            children = [data.variable_declaration, data.block, None];
         }
-        NodeData::VariableStatement(data) => children.extend(data.declaration_list),
-        NodeData::VariableDeclarationList(data) => arrays.extend(data.declarations),
-        NodeData::VariableDeclaration(data) => children.extend(data.name),
-        NodeData::Parameter(data) => children.extend(data.name),
-        NodeData::BindingElement(data) => children.extend(data.name),
-        NodeData::ClassDeclaration(data) => children.extend(data.name),
+        NodeData::VariableStatement(data) => children[0] = data.declaration_list,
+        NodeData::VariableDeclarationList(data) => array = data.declarations,
+        NodeData::VariableDeclaration(data) => children[0] = data.name,
+        NodeData::Parameter(data) => children[0] = data.name,
+        NodeData::BindingElement(data) => children[0] = data.name,
+        NodeData::ClassDeclaration(data) => children[0] = data.name,
         NodeData::FunctionDeclaration(data) => {
             // Only a reuse-flagged declaration's parameters/body participate
             // in the enclosing generateNames walk.
@@ -1841,23 +1793,22 @@ fn collect_function_body_declaration_name_events(
                         )?;
                     }
                 }
-                children.extend(data.body);
+                children[0] = data.body;
             }
         }
-        NodeData::ObjectBindingPattern(data) => arrays.extend(data.elements),
-        NodeData::ArrayBindingPattern(data) => arrays.extend(data.elements),
-        NodeData::ImportDeclaration(data) => children.extend(data.import_clause),
+        NodeData::ObjectBindingPattern(data) => array = data.elements,
+        NodeData::ArrayBindingPattern(data) => array = data.elements,
+        NodeData::ImportDeclaration(data) => children[0] = data.import_clause,
         NodeData::ImportClause(data) => {
-            children.extend(data.name);
-            children.extend(data.named_bindings);
+            children = [data.name, data.named_bindings, None];
         }
-        NodeData::NamespaceImport(data) => children.extend(data.name),
-        NodeData::NamespaceExport(data) => children.extend(data.name),
-        NodeData::NamedImports(data) => arrays.extend(data.elements),
-        NodeData::ImportSpecifier(data) => children.extend(data.property_name.or(data.name)),
+        NodeData::NamespaceImport(data) => children[0] = data.name,
+        NodeData::NamespaceExport(data) => children[0] = data.name,
+        NodeData::NamedImports(data) => array = data.elements,
+        NodeData::ImportSpecifier(data) => children[0] = data.property_name.or(data.name),
         _ => {}
     }
-    for child in children {
+    for child in children.into_iter().flatten() {
         collect_function_body_declaration_name_events(
             arena,
             source,
@@ -1865,7 +1816,7 @@ fn collect_function_body_declaration_name_events(
             events,
         )?;
     }
-    for array in arrays {
+    if let Some(array) = array {
         for child in arena
             .node_array(crate::TransformNodeArray::new(source, array))?
             .nodes

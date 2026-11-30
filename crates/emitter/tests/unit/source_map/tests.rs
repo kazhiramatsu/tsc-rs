@@ -78,6 +78,7 @@ fn map_url_rejects_unpaired_units_without_losing_the_original_value() {
         current_directory: "/project".into(),
         common_source_directory: "/project/".into(),
         use_case_sensitive_source_keys: true,
+        observes_source_maps: true,
     };
     for case in fixture["uris"].as_array().unwrap() {
         let input = tsc_diagnostics::JsString::from_code_units(

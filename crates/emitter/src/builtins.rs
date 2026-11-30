@@ -314,7 +314,6 @@ pub fn transform_ecmascript_module_with_host<'host>(
     Box::new(EcmaScriptModuleTransformer {
         module_kind: options.emit_module_kind(),
         preserve_jsx: options.jsx == Some(1),
-        rewrite_calls: relative_imports::ImportCallRewrites::default(),
         rewrite_relative_import_extensions: options
             .rewrite_relative_import_extensions
             .unwrap_or(false),
@@ -934,7 +933,6 @@ fn source_file_has_use_strict_prologue(
 
 struct EcmaScriptModuleTransformer<'host> {
     preserve_jsx: bool,
-    rewrite_calls: relative_imports::ImportCallRewrites,
     module_kind: i32,
     rewrite_relative_import_extensions: bool,
     import_helpers: bool,
@@ -982,13 +980,9 @@ impl Transformer for EcmaScriptModuleTransformer<'_> {
             .is_some();
         if was_external && self.rewrite_relative_import_extensions {
             let current_root = context.arena().root(source)?;
-            self.rewrite_calls.append(context.arena(), current_root)?;
-            let mut visitor = RelativeModuleSpecifierVisitor::new(
-                context,
-                source,
-                self.preserve_jsx,
-                &mut self.rewrite_calls,
-            );
+            let javascript = relative_imports::is_javascript_root(context.arena(), current_root)?;
+            let mut visitor =
+                RelativeModuleSpecifierVisitor::new(context, source, self.preserve_jsx, javascript);
             let rewritten = visitor.visit(current_root.node())?;
             visitor
                 .context
@@ -1928,7 +1922,9 @@ impl LazyChildVisitor for EcmaScriptModuleEqualsVisitor<'_> {
 
 struct RelativeModuleSpecifierVisitor<'context> {
     preserve_jsx: bool,
-    rewrite_calls: &'context mut relative_imports::ImportCallRewrites,
+    /// A JavaScript file rewrites `require` calls too, which no transform
+    /// flag marks: its tree is walked whole.
+    javascript: bool,
     context: &'context mut TransformationContext,
     source: TransformSourceId,
     nodes: NodeMemo<NodeId>,
@@ -1940,13 +1936,13 @@ impl<'context> RelativeModuleSpecifierVisitor<'context> {
         context: &'context mut TransformationContext,
         source: TransformSourceId,
         preserve_jsx: bool,
-        rewrite_calls: &'context mut relative_imports::ImportCallRewrites,
+        javascript: bool,
     ) -> Self {
         let nodes = node_memo(context.arena(), source);
         let arrays = array_memo(context.arena(), source);
         Self {
             preserve_jsx,
-            rewrite_calls,
+            javascript,
             context,
             source,
             nodes,
@@ -1963,14 +1959,39 @@ impl<'context> RelativeModuleSpecifierVisitor<'context> {
             .arena()
             .node_ref(self.source, id)
             .ok_or_else(|| TransformError::UnknownNode(self.node(id)))?;
+        // tsgo's ESModuleTransformer visits every node and rewrites a call it
+        // meets. A node whose transform flags are complete and carry no
+        // dynamic import, and that can hold no import or export declaration,
+        // has nothing to rewrite: it maps to itself, as its visit would have
+        // (update_node returns the original for an unchanged payload with
+        // unchanged flags). A JavaScript file is walked whole.
+        if !self.javascript {
+            let arena = self.context.arena();
+            if !matches!(
+                arena.node(original)?.kind,
+                SyntaxKind::SourceFile
+                    | SyntaxKind::ModuleDeclaration
+                    | SyntaxKind::ModuleBlock
+                    | SyntaxKind::ImportDeclaration
+                    | SyntaxKind::ExportDeclaration
+            ) && arena.transform_flags_complete(original)
+                && arena.transform_flags(original) & TransformFlags::CONTAINS_DYNAMIC_IMPORT
+                    == TransformFlags::NONE
+            {
+                self.nodes.insert(id, original.node());
+                return Ok(original);
+            }
+        }
         let mut data = self.context.arena().node(original)?.data();
         if matches!(data, NodeData::Token) {
             self.nodes.insert(id, original.node());
             return Ok(original);
         }
-        if self.rewrite_calls.take(original) {
+        if matches!(data, NodeData::CallExpression(_))
+            && relative_imports::rewrites_call(self.context.arena(), original, self.javascript)?
+        {
             let NodeData::CallExpression(call) = &mut data else {
-                unreachable!("rewrite queue contains calls");
+                unreachable!("matched a call above");
             };
             let original_array = call
                 .arguments
@@ -2537,7 +2558,6 @@ fn transform_module_with_optional_host<'resolver>(
 ) -> Box<dyn Transformer + 'resolver> {
     Box::new(CommonJsModuleTransformer {
         preserve_jsx: options.jsx == Some(1),
-        rewrite_calls: relative_imports::ImportCallRewrites::default(),
         resolver,
         host,
         module_kind: options.emit_module_kind(),
@@ -2555,7 +2575,6 @@ fn transform_module_with_optional_host<'resolver>(
 
 struct CommonJsModuleTransformer<'resolver> {
     preserve_jsx: bool,
-    rewrite_calls: relative_imports::ImportCallRewrites,
     resolver: &'resolver dyn EmitResolver,
     host: Option<&'resolver dyn EmitHost>,
     module_kind: i32,
@@ -2661,9 +2680,6 @@ impl Transformer for CommonJsModuleTransformer<'_> {
         if self.import_helpers && is_effective_external {
             self.collect_external_helpers_import(context, source, &mut info)?;
         }
-        if self.rewrite_relative_import_extensions {
-            self.rewrite_calls.append(context.arena(), current_root)?;
-        }
         let mut state = CommonJsModuleState {
             info,
             generated_module_bindings: BTreeMap::new(),
@@ -2671,14 +2687,8 @@ impl Transformer for CommonJsModuleTransformer<'_> {
             temp_ordinal: 0,
         };
         let options = self.visitor_options();
-        let mut visitor = CommonJsVisitor::new(
-            context,
-            source,
-            self.resolver,
-            options,
-            &mut state,
-            &mut self.rewrite_calls,
-        );
+        let mut visitor =
+            CommonJsVisitor::new(context, source, self.resolver, options, &mut state)?;
         let updated = visitor.transform_source_file(current_root)?;
         visitor.context.arena_mut()?.replace_root(source, updated)?;
         drop(visitor);
@@ -2736,7 +2746,6 @@ impl Transformer for CommonJsModuleTransformer<'_> {
                     self.resolver,
                     options,
                     state,
-                    &mut self.rewrite_calls,
                 );
                 visitor.substitute_at_print(node, kind)
             };
@@ -5084,7 +5093,9 @@ enum CommonJsVisitPhase {
 struct CommonJsVisitor<'context, 'resolver> {
     visit_phase: CommonJsVisitPhase,
     preserve_jsx: bool,
-    rewrite_calls: &'context mut relative_imports::ImportCallRewrites,
+    /// A JavaScript source: with rewriteRelativeImportExtensions its
+    /// `require` calls are rewritten too, and no transform flag marks them.
+    javascript: bool,
     context: &'context mut TransformationContext,
     source: TransformSourceId,
     resolver: &'resolver dyn EmitResolver,
@@ -5117,21 +5128,22 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
         resolver: &'resolver dyn EmitResolver,
         options: CommonJsVisitorOptions,
         state: &'context mut CommonJsModuleState,
-        rewrite_calls: &'context mut relative_imports::ImportCallRewrites,
-    ) -> Self {
+    ) -> Result<Self, TransformError> {
         let nodes = node_memo(context.arena(), source);
         let arrays = array_memo(context.arena(), source);
-        Self::with_memos(
+        let javascript =
+            relative_imports::is_javascript_root(context.arena(), context.arena().root(source)?)?;
+        Ok(Self::with_memos(
             CommonJsVisitPhase::Transform,
             context,
             source,
             resolver,
             options,
             state,
-            rewrite_calls,
+            javascript,
             nodes,
             arrays,
-        )
+        ))
     }
 
     /// The visitor of one print-time substitution: the Substitute phase
@@ -5143,8 +5155,8 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
         resolver: &'resolver dyn EmitResolver,
         options: CommonJsVisitorOptions,
         state: &'context mut CommonJsModuleState,
-        rewrite_calls: &'context mut relative_imports::ImportCallRewrites,
     ) -> Self {
+        // The Substitute phase rewrites no call and prunes nothing.
         Self::with_memos(
             CommonJsVisitPhase::Substitute,
             context,
@@ -5152,7 +5164,7 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
             resolver,
             options,
             state,
-            rewrite_calls,
+            false,
             DenseMemo::default(),
             DenseMemo::default(),
         )
@@ -5166,14 +5178,14 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
         resolver: &'resolver dyn EmitResolver,
         options: CommonJsVisitorOptions,
         state: &'context mut CommonJsModuleState,
-        rewrite_calls: &'context mut relative_imports::ImportCallRewrites,
+        javascript: bool,
         nodes: NodeMemo<NodeId>,
         arrays: ArrayMemo<NodeArrayId>,
     ) -> Self {
         Self {
             visit_phase,
             preserve_jsx: options.preserve_jsx,
-            rewrite_calls,
+            javascript,
             context,
             source,
             resolver,
@@ -7445,9 +7457,11 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
             .ok_or_else(|| TransformError::UnknownNode(self.node(id)))?;
         // tsc-port: transformModule visitorWorker @6.0.3 (module.ts): the
         // transform descends only into a subtree with a dynamic import, a
-        // destructuring assignment or an update of an identifier, or while
-        // an import/require call is still to be rewritten; everything else
-        // is substituted as it prints.
+        // destructuring assignment or an update of an identifier; everything
+        // else is substituted as it prints. tsgo recognizes an import or
+        // require call to rewrite where it meets it: a dynamic import is under
+        // the flag, and a JavaScript file's `require` calls carry none, so
+        // such a file is walked whole while rewriting.
         if self.visit_phase == CommonJsVisitPhase::Transform {
             let arena = self.context.arena();
             if arena.transform_flags_complete(original)
@@ -7456,7 +7470,7 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
                         | TransformFlags::CONTAINS_DESTRUCTURING_ASSIGNMENT
                         | TransformFlags::CONTAINS_UPDATE_EXPRESSION_FOR_IDENTIFIER)
                     == TransformFlags::NONE
-                && self.rewrite_calls.is_empty()
+                && !(self.rewrite_relative_import_extensions && self.javascript)
             {
                 self.nodes.insert(id, original.node());
                 return Ok(original);
@@ -9546,8 +9560,9 @@ impl<'context, 'resolver> CommonJsVisitor<'context, 'resolver> {
         original: TransformNode,
         mut data: tsc_syntax::nodes::CallExpressionData,
     ) -> Result<TransformNode, TransformError> {
-        let needs_rewrite =
-            self.visit_phase == CommonJsVisitPhase::Transform && self.rewrite_calls.take(original);
+        let needs_rewrite = self.visit_phase == CommonJsVisitPhase::Transform
+            && self.rewrite_relative_import_extensions
+            && relative_imports::rewrites_call(self.context.arena(), original, self.javascript)?;
         let is_dynamic_import = data
             .expression
             .and_then(|id| self.context.arena().node_ref(self.source, id))

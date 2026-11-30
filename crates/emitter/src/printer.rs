@@ -25375,7 +25375,7 @@ fn collect_source_comment_ranges_slow(
         if source.as_bytes().get(cursor..cursor + 2) == Some(b"/*") {
             let start = cursor;
             cursor += 2;
-            if let Some(relative_end) = source[cursor..].find("*/") {
+            if let Some(relative_end) = memchr::memmem::find(&source.as_bytes()[cursor..], b"*/") {
                 cursor += relative_end + 2;
             } else {
                 cursor = source.len();

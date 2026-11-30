@@ -546,11 +546,7 @@ fn print_prepared_declaration(
             diagnostics.clone(),
             new_line,
         )?;
-        (
-            mapped.declaration,
-            Some(mapped.map),
-            Some(mapped.observation),
-        )
+        (mapped.declaration, Some(mapped.map), mapped.observation)
     } else {
         (
             EmitArtifact::declaration(
