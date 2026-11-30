@@ -8,8 +8,17 @@ use std::sync::{Mutex, Once, OnceLock};
 pub const BLOCK_BYTES: usize = 16 * 1024;
 pub const RESERVE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const FREE: u32 = u32::MAX;
+/// Where the reservation starts: just below the store's reservation
+/// (`tsc_store`, 64 TiB), above the highest base of Linux's bottom-up mmap
+/// layout (a third of the address space plus up to 16 TiB of randomization:
+/// about 58.7 TiB on x86-64) and below the lowest PIE base (two thirds:
+/// about 85.3 TiB). 96 TiB, the address before, lies inside the PIE range of
+/// kernels with 32 bits of mmap randomization (up to about 101.3 TiB), where
+/// the executable or its heap sometimes held the region and the reservation
+/// failed (hosted Linux runs, 2026-11-30). One 16-bit chunk, so one `movz`
+/// on arm64 materializes it; the mapping ends below the store's.
 #[cfg(unix)]
-const FIRST_REGION: usize = 0x6000_0000_0000;
+const FIRST_REGION: usize = 0x3F00_0000_0000;
 #[cfg(target_arch = "wasm32")]
 const FIRST_REGION: usize = 0;
 #[cfg(unix)]
@@ -31,6 +40,9 @@ const TABLE_BYTES: usize = OWNER_BYTES
     };
 #[cfg(unix)]
 const MAPPING_BYTES: usize = RESERVE_BYTES as usize + TABLE_BYTES;
+// The mapping ends below the store's reservation (its first region, 64 TiB).
+#[cfg(unix)]
+const _: () = assert!(FIRST_REGION + MAPPING_BYTES <= 0x4000_0000_0000);
 
 // wasm has no virtual-address reservation. Static tables have link-time
 // addresses in linear memory; block storage comes from alloc_zeroed.
