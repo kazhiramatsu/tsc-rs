@@ -6016,15 +6016,12 @@ impl Printer {
             let single_quote = properties
                 .and_then(crate::LiteralNodeProperties::string_literal_single_quote)
                 .unwrap_or(false);
-            let quoted = quote_javascript_string(
-                &transformation
-                    .arena()
-                    .text_js(node.source(), data.text)?
-                    .to_utf16(),
+            write_quoted_string_literal(
+                writer,
+                transformation.arena().text_js(node.source(), data.text)?,
                 single_quote,
                 no_ascii_escaping,
             );
-            writer.write_string_literal_utf16(quoted.code_units());
             Ok(())
         }
     }
@@ -25978,10 +25975,14 @@ pub enum LiteralQuote {
 
 impl LiteralQuote {
     fn unit(self) -> u16 {
+        u16::from(self.byte())
+    }
+
+    fn byte(self) -> u8 {
         match self {
-            Self::Double => b'"' as u16,
-            Self::Single => b'\'' as u16,
-            Self::Backtick => b'`' as u16,
+            Self::Double => b'"',
+            Self::Single => b'\'',
+            Self::Backtick => b'`',
         }
     }
 }
@@ -26009,6 +26010,135 @@ fn quote_javascript_string(
     quoted.extend(escape_literal_text(units, quote, no_ascii_escaping));
     quoted.push(quote.unit());
     crate::JavaScriptString::from_code_units(quoted)
+}
+
+/// Write a string literal printed from its value (getLiteralText of a node
+/// without usable source text: the quotes around escapeString /
+/// escapeNonAsciiString). A value without an unpaired surrogate is escaped
+/// and written as UTF-8; the writer measures the same UTF-16 coordinates
+/// and records the same display part and snippet escape as for its code
+/// units. A value with an unpaired surrogate keeps the code-unit path, the
+/// only one that can carry the surrogate to its `\uXXXX` escape.
+fn write_quoted_string_literal(
+    writer: &mut TextWriter,
+    text: tsc_types::JsStr<'_>,
+    single_quote: bool,
+    no_ascii_escaping: bool,
+) {
+    match text.as_str() {
+        Some(text) => {
+            writer.write_string_literal(&quote_javascript_str(
+                text,
+                single_quote,
+                no_ascii_escaping,
+            ));
+        }
+        None => {
+            let quoted = quote_javascript_string(&text.to_utf16(), single_quote, no_ascii_escaping);
+            writer.write_string_literal_utf16(quoted.code_units());
+        }
+    }
+}
+
+/// [`quote_javascript_string`] of a value without an unpaired surrogate,
+/// as UTF-8.
+fn quote_javascript_str(text: &str, single_quote: bool, no_ascii_escaping: bool) -> String {
+    let quote = if single_quote {
+        LiteralQuote::Single
+    } else {
+        LiteralQuote::Double
+    };
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push(char::from(quote.byte()));
+    escape_literal_str_into(text, quote, no_ascii_escaping, &mut quoted);
+    quoted.push(char::from(quote.byte()));
+    quoted
+}
+
+/// [`escape_literal_text`] of UTF-8 text, appended to `out`: the same
+/// escapes, decided on the same code units (a scalar value above U+FFFF is
+/// the surrogate pair the code-unit form escapes unit by unit, or keeps
+/// whole under NoAsciiEscaping). Runs of printable ASCII are copied whole.
+fn escape_literal_str_into(
+    text: &str,
+    quote: LiteralQuote,
+    no_ascii_escaping: bool,
+    out: &mut String,
+) {
+    let bytes = text.as_bytes();
+    let quote_byte = quote.byte();
+    let backtick = quote == LiteralQuote::Backtick;
+    let mut plain = 0;
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        let next = bytes.get(index + 1).copied();
+        if (0x20..=0x7f).contains(&byte)
+            && byte != quote_byte
+            && byte != b'\\'
+            && !(backtick && byte == b'$' && next == Some(b'{'))
+        {
+            index += 1;
+            continue;
+        }
+        out.push_str(&text[plain..index]);
+        if byte < 0x80 {
+            let mut width = 1;
+            match byte {
+                0 => out.push_str(if next.is_some_and(|next| next.is_ascii_digit()) {
+                    "\\x00"
+                } else {
+                    "\\0"
+                }),
+                8 => out.push_str("\\b"),
+                9 => out.push_str("\\t"),
+                b'\n' if !backtick => out.push_str("\\n"),
+                11 => out.push_str("\\v"),
+                12 => out.push_str("\\f"),
+                b'\r' if backtick && next == Some(b'\n') => {
+                    out.push_str("\\r\\n");
+                    width = 2;
+                }
+                b'\r' => out.push_str("\\r"),
+                // A template keeps its line feeds.
+                b'\n' => out.push('\n'),
+                _ if byte < 0x20 => push_unicode_escape(out, u16::from(byte)),
+                // The quote, a backslash, or a template's `$` before `{`.
+                _ => {
+                    out.push('\\');
+                    out.push(char::from(byte));
+                }
+            }
+            index += width;
+        } else {
+            let character = text[index..]
+                .chars()
+                .next()
+                .expect("a non-ASCII byte outside a scalar's continuation starts one");
+            match character {
+                '\u{85}' => out.push_str("\\u0085"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                _ if no_ascii_escaping => out.push(character),
+                _ => {
+                    let mut units = [0; 2];
+                    for &unit in character.encode_utf16(&mut units).iter() {
+                        push_unicode_escape(out, unit);
+                    }
+                }
+            }
+            index += character.len_utf8();
+        }
+        plain = index;
+    }
+    out.push_str(&text[plain..]);
+}
+
+fn push_unicode_escape(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push_str("\\u");
+    for shift in [12, 8, 4, 0] {
+        out.push(char::from(HEX[usize::from((unit >> shift) & 0xf)]));
+    }
 }
 
 /// tsgo `printer.EscapeString`: a string's text for the quote, escaped
@@ -26325,6 +26455,10 @@ mod comment_classification_tests;
 #[cfg(test)]
 #[path = "../tests/unit/emission_plan.rs"]
 mod emission_plan_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/string_literal_utf8.rs"]
+mod string_literal_utf8_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/node_events.rs"]
