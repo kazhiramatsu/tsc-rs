@@ -2472,6 +2472,30 @@ hosted の rust job は初回に、tsc-rs-cli の contract test 2 件が `arena 
 
 main の code は fp2 + arena の定数で、binary はまだ build していない。次の計測は main の binary を先に build してから行う。
 
+**結果 81（2026-12-01：emit の単価を下げる（方向 1）— 枠 e11 の排他内訳と、その Stack 1 を着地（PR #1056））**
+
+**枠 e11（16:1x、main の binary `n-main1201`、1 thread）。** 候補 A（preset の配り方）を切った後、所有者の方向 1（file の配り方ではなく emit の処理単価そのものを下げる）の起点として、ts-js / next-all / effect-all の emit の差を排他的に分けた（両 port の全 sample を同じ行の一覧に載せ、行の差が差全体に一致する。ours は `TSRS_FAST=1 TSRS_WORKERS=1 TSRS_CHECKERS=1`、tsrs 7.1.0-beta.tsrs3 は `--fast --singleThreaded`）。
+- 差：ts-js +232、next +281、effect +59 M cycle。source map 以外の印字 +214 / +267 / +382、source map +2 / −392 / −447。
+- 行ごとの上限を表にし、小さく確かな行から順に 3 つの stack にまとめた：S1（宣言 signature の記録 E5 + 文字列 literal の UTF-8 出力）、S2（module specifier と container の行 3a / 3b / 3c）、S3（印字の行 4a / 4b / 4c）。
+
+**Stack 1（PR #1056、merge `dfd08e1fd`、hosted run 46651501283）。** 2 commit。
+- E5（`compiler: record declaration signatures only when the program reads them`）：signature の記録を読むのは incremental な program だけ（skip の判定は composite の古い signature がある時だけ使う）。tsgo もこの書き込み hook を incremental の emit にだけ付ける。それ以外の program では書き込みを内側の sink へ直接渡す。e11 で effect all の `record_of` は 36.3 M cycle（0.63 %）。
+- 文字列 literal（`emitter: escape and write a string literal's value as UTF-8`）：値から印字する literal（declaration の文字列 literal 型など）を、UTF-16 の vector 3 本と 2 回の変換を通さず、1 回で UTF-8 に escape して書く。対になっていない surrogate を含む値だけ従来の code unit の経路に残す。e11 でこの行は 179 M cycle（tsrs 93 M）。
+
+**命令数（1 thread、5 回）。** effect all −1.03 %（E5）/ −3.06 %（文字列）、計 −4.06 %。next all −0.22 %、ts js −0.14 %。`--noEmit` の対照は −0.07 % / +0.01 %。
+
+**枠 e12（21:34–21:44、9 round、base は `n-main1201` を 2 回）。**
+- 1 thread の effect all の cycle は −3.19 %（9 round とも低い）、壁時計 −3.32 %、peak −26.9 MiB。前もって書いた規則（−1.2 % 以上で 7 / 9 以上）を満たす。
+- 既定の effect all −3.71 %、preset の effect all −4.77 %、ts js も既定 −1.57 % / preset −3.02 %。
+- ただし playwright all が既定（+4.30 %）と preset（+7.92 %）で out、preset の effect none（`--noEmit` の対照）も out（+3.49 %）。いずれも全 thread の cycle は横ばいか減。peak は next all（既定）+2.1 MiB、ts js（preset）+2.6 MiB で +2 MiB の線をわずかに超えた。規則に従いマージせず所有者に報告した。
+
+**枠 e12b（21:52–21:57、31 round）。** 所有者の了承で、外れた 3 セルと peak の 2 セルを測り直した（前もって書いた規則：out なし、peak は高い方の base の中央値 +2 MiB 以内）。
+- 既定 playwright all −0.51 %（counts）、既定 next all −0.33 %（counts）、preset playwright all −0.53 %（範囲内）、preset effect none −0.25 %（範囲内）、preset ts js −0.68 %（counts）。peak はすべて高い方の base の中央値以下。規則を満たし採用した。
+
+**検査。** emitter と compiler の test 749 件、tsgo との emit identity（7 案件 × 既定 / preset、両 commit の binary）、VS Code の JavaScript tree 9,244 file、8 案件の `--noEmit` の出力、変更した経路の conformance 728 件、すべて一致。
+
+main の code は Stack 1 を含む。次は Stack 2（3a / 3c / 3b）の検査と 5 回の命令数・preset の peak。
+
 ## 構造変更の試作と評価（2026-11-07、採用なし）
 
 [下記の計画](#次のアルゴリズムデータ構造変更の計画2026-11-07) に沿って、call-scoped な object 構文共有と
