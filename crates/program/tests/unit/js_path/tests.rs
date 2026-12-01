@@ -154,3 +154,34 @@ fn change_extension_matches_tsgo() {
         );
     }
 }
+
+#[test]
+fn file_extension_is_counts_code_units_for_ascii_extensions_by_bytes() {
+    // tsgo FileExtensionIs: len(path) > len(extension) && HasSuffix; the byte
+    // test of an ASCII extension must answer as the code-unit count does.
+    let lone =
+        JsString::from_code_units(&[0xd800, u16::from(b'.'), u16::from(b't'), u16::from(b's')]);
+    let cases: [(JsString, &str); 10] = [
+        (JsString::from("a.ts"), ".ts"),
+        (JsString::from(".ts"), ".ts"),
+        (JsString::from("é.ts"), ".ts"),
+        (JsString::from("😀.d.ts"), ".d.ts"),
+        (JsString::from(".d.ts"), ".d.ts"),
+        (JsString::from("a.d.ts"), ".ts"),
+        (JsString::from("a.tsx"), ".ts"),
+        (JsString::from(""), ".ts"),
+        (lone, ".ts"),
+        (JsString::from("éé"), "é"),
+    ];
+    for (path, extension) in cases {
+        let by_units = path.as_js().len_units() > extension.encode_utf16().count()
+            && path.as_js().ends_with(extension);
+        assert_eq!(
+            file_extension_is(path.as_js(), extension),
+            by_units,
+            "{path:?} {extension:?}"
+        );
+    }
+    assert!(file_extension_is(JsString::from("é.ts").as_js(), ".ts"));
+    assert!(!file_extension_is(JsString::from(".ts").as_js(), ".ts"));
+}

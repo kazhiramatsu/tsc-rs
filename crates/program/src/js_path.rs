@@ -756,6 +756,12 @@ pub const EXTENSIONS_TO_REMOVE: [&str; 12] = [
 /// tsgo `FileExtensionIs`: a path longer than the extension ending in it.
 pub fn file_extension_is<'p>(path: impl Into<JsStr<'p>>, extension: &str) -> bool {
     let path = path.into();
+    if extension.is_ascii() {
+        // An ASCII extension (every one tsgo tests) is a code unit a byte, so
+        // a path ending in it holds more code units exactly when it holds
+        // more bytes: no walk over the path's code units.
+        return path.as_bytes().len() > extension.len() && path.ends_with(extension);
+    }
     path.len_units() > extension.encode_utf16().count() && path.ends_with(extension)
 }
 
