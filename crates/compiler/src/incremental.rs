@@ -150,6 +150,7 @@ pub(crate) struct RecordingSharedSink<'s> {
     composite: Option<Arc<CompositeSignatures>>,
     build: bool,
     hash_with_text: bool,
+    records_wanted: bool,
     records: Mutex<Vec<DeclarationRecord>>,
     writes: AtomicUsize,
 }
@@ -157,16 +158,18 @@ pub(crate) struct RecordingSharedSink<'s> {
 impl SharedOutputSink for RecordingSharedSink<'_> {
     fn write_shared(&self, artifact: EmitArtifact) -> Result<EmitWriteDisposition, EmitIoError> {
         self.writes.fetch_add(1, Ordering::Relaxed);
-        if let Some(mut record) = record_of(&artifact, self.hash_with_text) {
-            let (skip, differs_only_in_map) =
-                skip_declaration_write(self.composite.as_deref(), self.build, &record);
-            record.differs_only_in_map = differs_only_in_map;
-            self.records
-                .lock()
-                .expect("declaration records are never poisoned")
-                .push(record);
-            if skip {
-                return Ok(EmitWriteDisposition::SkippedUnchanged);
+        if self.records_wanted {
+            if let Some(mut record) = record_of(&artifact, self.hash_with_text) {
+                let (skip, differs_only_in_map) =
+                    skip_declaration_write(self.composite.as_deref(), self.build, &record);
+                record.differs_only_in_map = differs_only_in_map;
+                self.records
+                    .lock()
+                    .expect("declaration records are never poisoned")
+                    .push(record);
+                if skip {
+                    return Ok(EmitWriteDisposition::SkippedUnchanged);
+                }
             }
         }
         self.inner.write_shared(artifact)
@@ -183,25 +186,39 @@ pub(crate) struct SignatureRecordingSink<'s> {
     composite: Option<Arc<CompositeSignatures>>,
     build: bool,
     hash_with_text: bool,
+    records_wanted: bool,
     eager_source_roots: bool,
     records: Vec<DeclarationRecord>,
     writes: usize,
 }
 
 impl<'s> SignatureRecordingSink<'s> {
-    pub(crate) fn new(sink: &'s mut dyn OutputSink, hash_with_text: bool) -> Self {
-        Self::with_composite_signatures(sink, None, false, hash_with_text)
+    /// `records_read`: as in [`Self::with_composite_signatures`].
+    pub(crate) fn new(
+        sink: &'s mut dyn OutputSink,
+        hash_with_text: bool,
+        records_read: bool,
+    ) -> Self {
+        Self::with_composite_signatures(sink, None, false, hash_with_text, records_read)
     }
 
     /// `build`: the command is `tsc -b` (a declaration file that differs
     /// only in its map is recorded as such); `hash_with_text`: the
-    /// signatures carry the declaration text (tsgo `hashWithText`).
+    /// signatures carry the declaration text (tsgo `hashWithText`);
+    /// `records_read`: the program reads the records after the emit (an
+    /// incremental program - tsgo installs this write hook only in the
+    /// incremental program's emit, execute/incremental/emitfileshandler.go).
+    /// A declaration file is recorded when the records are read or a
+    /// composite project's old signatures decide whether it is written;
+    /// otherwise every write goes straight to `sink`.
     pub(crate) fn with_composite_signatures(
         sink: &'s mut dyn OutputSink,
         composite: Option<CompositeSignatures>,
         build: bool,
         hash_with_text: bool,
+        records_read: bool,
     ) -> Self {
+        let records_wanted = records_read || composite.is_some();
         let composite = composite.map(Arc::new);
         let eager_source_roots = sink.writes_source_roots_eagerly();
         if sink.shared().is_some() {
@@ -215,12 +232,14 @@ impl<'s> SignatureRecordingSink<'s> {
                     composite: composite.clone(),
                     build,
                     hash_with_text,
+                    records_wanted,
                     records: Mutex::new(Vec::new()),
                     writes: AtomicUsize::new(0),
                 }),
                 composite,
                 build,
                 hash_with_text,
+                records_wanted,
                 eager_source_roots,
                 records: Vec::new(),
                 writes: 0,
@@ -232,6 +251,7 @@ impl<'s> SignatureRecordingSink<'s> {
                 composite,
                 build,
                 hash_with_text,
+                records_wanted,
                 eager_source_roots,
                 records: Vec::new(),
                 writes: 0,
@@ -288,13 +308,15 @@ impl OutputSink for SignatureRecordingSink<'_> {
             return shared.write_shared(artifact);
         }
         self.writes += 1;
-        if let Some(mut record) = record_of(&artifact, self.hash_with_text) {
-            let (skip, differs_only_in_map) =
-                skip_declaration_write(self.composite.as_deref(), self.build, &record);
-            record.differs_only_in_map = differs_only_in_map;
-            self.records.push(record);
-            if skip {
-                return Ok(EmitWriteDisposition::SkippedUnchanged);
+        if self.records_wanted {
+            if let Some(mut record) = record_of(&artifact, self.hash_with_text) {
+                let (skip, differs_only_in_map) =
+                    skip_declaration_write(self.composite.as_deref(), self.build, &record);
+                record.differs_only_in_map = differs_only_in_map;
+                self.records.push(record);
+                if skip {
+                    return Ok(EmitWriteDisposition::SkippedUnchanged);
+                }
             }
         }
         self.ordered
@@ -2103,5 +2125,102 @@ impl<'p> Assembly<'p> {
             missing_package_jsons,
             content_mapper_identities: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod recording_sink_tests {
+    use super::*;
+    use tsc_emitter::{EmitTextMetadata, MemoryOutputSink};
+
+    fn declaration(source: &str, output: &str, text: &str) -> EmitArtifact {
+        EmitArtifact::declaration(
+            output,
+            text,
+            false,
+            Some(vec![JsString::from(source)]),
+            EmitTextMetadata::default(),
+        )
+    }
+
+    fn javascript(source: &str, output: &str, text: &str) -> EmitArtifact {
+        EmitArtifact::javascript(
+            output,
+            text,
+            false,
+            Some(vec![JsString::from(source)]),
+            EmitTextMetadata::default(),
+        )
+    }
+
+    #[test]
+    fn a_program_that_reads_no_records_records_nothing_and_forwards_every_write() {
+        let mut memory = MemoryOutputSink::new();
+        let mut recording = SignatureRecordingSink::new(&mut memory, false, false);
+        let written = recording
+            .write(declaration(
+                "/p/a.ts",
+                "/p/a.d.ts",
+                "export declare const a = 1;\n",
+            ))
+            .expect("the write succeeds");
+        assert_eq!(written, EmitWriteDisposition::Written);
+        recording
+            .write(javascript("/p/a.ts", "/p/a.js", "export const a = 1;\n"))
+            .expect("the write succeeds");
+        assert!(recording.records().is_empty());
+        assert!(recording.wrote_anything());
+        let paths = memory
+            .writes()
+            .iter()
+            .map(|artifact| artifact.path().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [JsString::from("/p/a.d.ts"), JsString::from("/p/a.js")]
+        );
+    }
+
+    #[test]
+    fn an_incremental_program_records_each_declaration_file_with_its_signature() {
+        let text = "export declare const a = 1;\n";
+        let mut memory = MemoryOutputSink::new();
+        let mut recording = SignatureRecordingSink::new(&mut memory, false, true);
+        recording
+            .write(javascript("/p/a.ts", "/p/a.js", "export const a = 1;\n"))
+            .expect("the write succeeds");
+        recording
+            .write(declaration("/p/a.ts", "/p/a.d.ts", text))
+            .expect("the write succeeds");
+        let records = recording.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].source, JsString::from("/p/a.ts"));
+        assert_eq!(records[0].output, JsString::from("/p/a.d.ts"));
+        assert_eq!(records[0].signature, compute_hash_with_text(text, false));
+        assert_eq!(memory.writes().len(), 2);
+    }
+
+    #[test]
+    fn old_composite_signatures_decide_the_write_even_when_no_records_are_read() {
+        let text = "export declare const a = 1;\n";
+        let mut composite = CompositeSignatures::new();
+        composite.insert(
+            JsString::from("/p/a.ts"),
+            (compute_hash_with_text(text, false), true),
+        );
+        let mut memory = MemoryOutputSink::new();
+        let mut recording = SignatureRecordingSink::with_composite_signatures(
+            &mut memory,
+            Some(composite),
+            false,
+            false,
+            false,
+        );
+        let unchanged = recording
+            .write(declaration("/p/a.ts", "/p/a.d.ts", text))
+            .expect("the skip succeeds");
+        assert_eq!(unchanged, EmitWriteDisposition::SkippedUnchanged);
+        assert_eq!(recording.records().len(), 1);
+        assert!(memory.writes().is_empty());
     }
 }

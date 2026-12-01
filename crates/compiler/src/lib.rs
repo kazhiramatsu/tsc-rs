@@ -2454,6 +2454,7 @@ impl ProgramSession {
                     driver.composite_signatures(),
                     build_mode,
                     testing,
+                    checked.incremental.is_some(),
                 );
                 // The units an incremental program re-emits (tsgo
                 // emitFilesIncremental), with the plan they index.
@@ -2638,7 +2639,8 @@ impl ProgramSession {
             .map_err(DriverError::Emit);
         };
         let preflight_diagnostics = preflight.diagnostics().to_vec();
-        let mut recording = incremental::SignatureRecordingSink::new(sink, testing);
+        let mut recording =
+            incremental::SignatureRecordingSink::new(sink, testing, checked.incremental.is_some());
         emit_files(
             &UnavailableEmitResolver,
             &emit_host,
@@ -2741,11 +2743,14 @@ impl ProgramSession {
             },
         );
         let mut planner = driver.planner();
+        // The records are read after the check exactly when the check
+        // gathers incremental facts (`checked.incremental` below).
         let mut recording = incremental::SignatureRecordingSink::with_composite_signatures(
             sink,
             driver.composite_signatures(),
             build_mode,
             testing,
+            incremental_facts_requested,
         );
         let sink: &mut dyn OutputSink = &mut recording;
         let inputs_started = std::time::Instant::now();
