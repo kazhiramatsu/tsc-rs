@@ -3458,8 +3458,8 @@ impl Printer {
                 .and_then(crate::EmitMetadata::original)
                 .is_none()
         {
-            let text = self.original_text_without_leading_trivia(transformation, node)?;
-            self.write_identifier_text(writer, &text);
+            let text = self.original_identifier_text(transformation, node)?;
+            self.write_identifier_text(writer, text);
             return Ok(());
         }
 
@@ -5364,15 +5364,13 @@ impl Printer {
                 )? {
                     match classification {
                         Some(classification) => {
-                            let text = self
-                                .original_text_without_leading_trivia(transformation, spelling)?;
-                            writer.write_symbol_classified(&text, classification);
+                            let text = self.original_identifier_text(transformation, spelling)?;
+                            writer.write_symbol_classified(text, classification);
                             Ok(())
                         }
                         None => {
-                            let text = self
-                                .original_text_without_leading_trivia(transformation, spelling)?;
-                            self.write_identifier_text(writer, &text);
+                            let text = self.original_identifier_text(transformation, spelling)?;
+                            self.write_identifier_text(writer, text);
                             Ok(())
                         }
                     }
@@ -5412,9 +5410,8 @@ impl Printer {
                     node,
                     data.text(),
                 )? {
-                    let text =
-                        self.original_text_without_leading_trivia(transformation, spelling)?;
-                    self.write_identifier_text(writer, &text);
+                    let text = self.original_identifier_text(transformation, spelling)?;
+                    self.write_identifier_text(writer, text);
                 } else {
                     self.write_identifier_text(writer, data.text());
                 }
@@ -21511,12 +21508,34 @@ impl Printer {
     }
 
     /// A parsed node's source text without its leading trivia, its new
-    /// lines the printer's.
-    fn original_text_without_leading_trivia(
+    /// lines the printer's (borrowed unless it holds a line break).
+    fn original_text_without_leading_trivia<'text>(
         &self,
-        transformation: &TransformationResult<'_>,
+        transformation: &'text TransformationResult<'_>,
         node: TransformNode,
-    ) -> Result<String, PrinterError> {
+    ) -> Result<Cow<'text, str>, PrinterError> {
+        let slice = self.original_slice_without_leading_trivia(transformation, node)?;
+        Ok(normalize_new_lines(slice, self.options.new_line.text()))
+    }
+
+    /// A parsed identifier's source text: one token, which holds no line
+    /// break, so it is written as the source has it.
+    fn original_identifier_text<'text>(
+        &self,
+        transformation: &'text TransformationResult<'_>,
+        node: TransformNode,
+    ) -> Result<&'text str, PrinterError> {
+        let text = self.original_slice_without_leading_trivia(transformation, node)?;
+        debug_assert!(!text.contains(['\r', '\n']), "identifier text {text:?}");
+        Ok(text)
+    }
+
+    /// A parsed node's source slice from its token start to its end.
+    fn original_slice_without_leading_trivia<'text>(
+        &self,
+        transformation: &'text TransformationResult<'_>,
+        node: TransformNode,
+    ) -> Result<&'text str, PrinterError> {
         let source = transformation.arena().source(node.source())?.syntax();
         let record = transformation.arena().node(node)?;
         let range = SourceRange::from_raw(record.pos, record.end, source.positions())?;
@@ -21533,11 +21552,10 @@ impl Printer {
         let range = SourceByteRange::new(start, end, source.positions())?;
         let start = range.start().value();
         let end = range.end().value();
-        let slice = source
+        source
             .text()
             .get(start as usize..end as usize)
-            .ok_or(PrinterError::InvalidTextSlice { start, end })?;
-        Ok(normalize_new_lines(slice, self.options.new_line.text()).into_owned())
+            .ok_or(PrinterError::InvalidTextSlice { start, end })
     }
 
     /// A cloned identifier can be structurally synthetic while its spelling
