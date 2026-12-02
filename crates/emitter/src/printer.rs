@@ -17202,8 +17202,8 @@ impl Printer {
         let range = owner.range.range();
         if let Some(start) = range.start() {
             let start = start.value() as usize;
-            let code_start = range
-                .leading_trivia_end(source.text(), source.positions())?
+            let code_start = self
+                .comment_range_code_start(range, source)?
                 .expect("comment range has a source start")
                 .value() as usize;
             if start < code_start {
@@ -17272,8 +17272,8 @@ impl Printer {
             return Ok(None);
         };
         let start = start.value() as usize;
-        let code_start = range
-            .leading_trivia_end(source.text(), source.positions())?
+        let code_start = self
+            .comment_range_code_start(range, source)?
             .expect("comment range has a source start")
             .value() as usize;
         let mut previous_end = start;
@@ -21603,9 +21603,21 @@ impl Printer {
         else {
             return Err(PrinterError::SyntheticNodeWorkerUnavailable(node));
         };
-        let range = range.without_leading_trivia(source.text(), source.positions())?;
-        let start = range.start().value() as usize;
-        let end = range.end().value() as usize;
+        // As in `original_text_without_leading_trivia`: the memoized
+        // unbounded scan clamped to the end is the bounded scan's answer.
+        let end = range.end().value();
+        let start = self
+            .token_start(source.text(), range.start().value())
+            .min(end);
+        let trimmed = SourceByteRange::new(start, end, source.positions())?;
+        debug_assert_eq!(
+            range
+                .without_leading_trivia(source.text(), source.positions())
+                .ok(),
+            Some(trimmed)
+        );
+        let start = trimmed.start().value() as usize;
+        let end = trimmed.end().value() as usize;
         let slice = source
             .text()
             .get(start..end)
@@ -21984,8 +21996,8 @@ impl Printer {
         } else {
             emit_source_intervening_comments_of_position(source.text(), start, writer);
         }
-        let code_start = range
-            .leading_trivia_end(source.text(), source.positions())?
+        let code_start = self
+            .comment_range_code_start(range, source)?
             .expect("comment range has a source start")
             .value() as usize;
         let position = SourceBytePosition::new(
@@ -22045,8 +22057,8 @@ impl Printer {
             return Ok(None);
         }
         let source = transformation.arena().source(owner_source)?.syntax();
-        let code_start = owner_range
-            .leading_trivia_end(source.text(), source.positions())?
+        let code_start = self
+            .comment_range_code_start(owner_range, source)?
             .expect("comment range has a source start");
         let next = SourceBytePosition::new(
             token_resume
@@ -22091,8 +22103,8 @@ impl Printer {
         {
             return Ok(None);
         }
-        let next = owner_range
-            .leading_trivia_end(source.text(), source.positions())?
+        let next = self
+            .comment_range_code_start(owner_range, source)?
             .expect("comment range has a source start");
         Ok(Some(
             CommentResume::new(
@@ -22373,8 +22385,8 @@ impl Printer {
             return Ok(SourceLeadingCommentPhaseVisit::Suppressed);
         }
         let start = range_start.value() as usize;
-        let code_start = range
-            .leading_trivia_end(source.text(), source.positions())?
+        let code_start = self
+            .comment_range_code_start(range, source)?
             .expect("comment range has a source start")
             .value() as usize;
         let trivia_start = if let Some(resume) = resume {
@@ -24878,6 +24890,35 @@ impl Printer {
             location.column(),
         );
         Ok(())
+    }
+
+    /// [`CommentSourceRange::leading_trivia_end`] through the token-start
+    /// memo: a node and its first descendants share a full start, so their
+    /// comment phases ask for one token start several times. The bounded
+    /// scan stops at the range end; the unbounded memoized scan clamped to
+    /// it gives the same position.
+    fn comment_range_code_start(
+        &self,
+        range: CommentSourceRange,
+        source: &tsc_syntax::SourceFile,
+    ) -> Result<Option<SourceBytePosition>, PrinterError> {
+        let (start, end) = match range {
+            CommentSourceRange::Original(range) => (range.start().value(), range.end().value()),
+            CommentSourceRange::StartOnly(start) => (start.value(), source.positions().byte_len()),
+            CommentSourceRange::Synthesized | CommentSourceRange::EndOnly(_) => return Ok(None),
+        };
+        let code_start = SourceBytePosition::new(
+            self.token_start(source.text(), start).min(end),
+            source.positions(),
+        )?;
+        debug_assert_eq!(
+            range
+                .leading_trivia_end(source.text(), source.positions())
+                .ok()
+                .flatten(),
+            Some(code_start)
+        );
+        Ok(Some(code_start))
     }
 
     /// `skip_trivia(text, position)` through the one-entry memo.
