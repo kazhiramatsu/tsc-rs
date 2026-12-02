@@ -1341,122 +1341,93 @@ enum ListElementPosition {
     Detached(u32),
 }
 
-/// Structural decisions derived from the final transformed tree, with helper
-/// ownership registered for the duration of a source-file print. Keeping these
-/// in the printer avoids rebuilding parent links on session-owned synthetic
-/// nodes and keeps target-specific spelling out of ECMAScript transformers.
+/// The structural state of one print: helper ownership registered for the
+/// duration of a source-file print, the Block body of the innermost
+/// function-like that prints it, and the nodes asked so far whether a literal
+/// in their subtree is restructured. tsgo's printer decides both where it
+/// prints (`emitSignatureAndBody` calls `emitBlockFunctionBody` directly; a
+/// literal's text follows its own flags), so no walk of the whole tree
+/// precedes a print.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct EmissionPlan {
-    // Membership-only sets over node handles (never iterated): hashed.
-    structured_nodes: rustc_hash::FxHashSet<TransformNode>,
-    function_body_blocks: rustc_hash::FxHashSet<TransformNode>,
     block_helpers: BTreeMap<TransformNode, Vec<EmitHelper>>,
+    /// Set by [`Printer::with_function_body`] while a function-like prints
+    /// its Block body.
+    function_body: Option<TransformNode>,
+    /// The non-token nodes asked by [`Printer::is_structured`] and their
+    /// subtrees' answers.
+    structured_subtrees: std::cell::RefCell<rustc_hash::FxHashMap<TransformNode, bool>>,
 }
 
-/// One immutable source borrow for the complete pre-hook plan snapshot.
-/// Child IDs remain in their parent's source; invalid local IDs fail before
-/// recursion, so every memoized record belongs to this one dense span.
-struct EmissionPlanWalk<'a> {
+/// Whether the printer writes literal token `record` from its value rather
+/// than its source text: an invalid numeric literal, one with separators
+/// below ES2021, and every bigint literal.
+fn literal_is_restructured(record: &tsc_syntax::nodes::Node, target: Option<ScriptTarget>) -> bool {
+    match record.kind {
+        SyntaxKind::NumericLiteral => {
+            let flags = TokenFlags::from_bits(i32::from(record.numeric_literal_flags()));
+            flags.intersects(TokenFlags::IS_INVALID)
+                || flags.contains(TokenFlags::CONTAINS_SEPARATOR)
+                    && target.is_none_or(|target| target < ScriptTarget::ES2021)
+        }
+        SyntaxKind::BigIntLiteral => true,
+        _ => false,
+    }
+}
+
+/// One immutable source borrow for the subtree of one asked node. Child IDs
+/// remain in their parent's source; an invalid local ID fails the question in
+/// depth-first order.
+struct StructuredSubtreeWalk<'a> {
     source: TransformSourceId,
     base: u32,
     arena: &'a tsc_syntax::NodeArena,
     nodes: &'a [tsc_syntax::nodes::Node],
     target: Option<ScriptTarget>,
-    memo: Vec<u8>,
-    plan: EmissionPlan,
+    answers: &'a mut rustc_hash::FxHashMap<TransformNode, bool>,
     children: Vec<NodeId>,
 }
-impl EmissionPlanWalk<'_> {
-    // Ordinary tokens need neither a child walk nor a recursive worker frame.
-    #[inline(always)]
+impl StructuredSubtreeWalk<'_> {
     fn collect(
         &mut self,
         node: NodeId,
         record: &tsc_syntax::nodes::Node,
-        index: usize,
     ) -> Result<bool, PrinterError> {
-        if self.memo[index] != 0 {
-            return Ok(self.memo[index] == 2);
+        if record.kind.value() <= SyntaxKind::LastToken.value() {
+            return Ok(literal_is_restructured(record, self.target));
         }
-        if record.kind.value() <= SyntaxKind::LastToken.value()
-            && record.kind != SyntaxKind::NumericLiteral
-            && record.kind != SyntaxKind::BigIntLiteral
-        {
-            self.memo[index] = 1;
-            return Ok(false);
+        let handle = TransformNode::new(self.source, node);
+        if let Some(&answer) = self.answers.get(&handle) {
+            return Ok(answer);
         }
-        self.collect_worker(node, record, index)
-    }
-    #[inline(never)]
-    fn collect_worker(
-        &mut self,
-        node: NodeId,
-        record: &tsc_syntax::nodes::Node,
-        index: usize,
-    ) -> Result<bool, PrinterError> {
-        let function_body = match record.kind {
-            SyntaxKind::FunctionDeclaration
-            | SyntaxKind::FunctionExpression
-            | SyntaxKind::ArrowFunction
-            | SyntaxKind::MethodDeclaration
-            | SyntaxKind::GetAccessor
-            | SyntaxKind::SetAccessor
-            | SyntaxKind::Constructor
-            | SyntaxKind::ClassStaticBlockDeclaration => record.body_field(),
-            _ => None,
-        };
-        if let Some(body) = function_body.filter(|body| {
-            self.nodes
-                .get(body.index().wrapping_sub(self.base) as usize)
-                .is_some_and(|body| body.kind == SyntaxKind::Block)
-        }) {
-            self.plan
-                .function_body_blocks
-                .insert(TransformNode::new(self.source, body));
-        }
-        let mut structured = match record.kind {
-            SyntaxKind::NumericLiteral => {
-                let flags = TokenFlags::from_bits(i32::from(record.numeric_literal_flags()));
-                flags.intersects(TokenFlags::IS_INVALID)
-                    || flags.contains(TokenFlags::CONTAINS_SEPARATOR)
-                        && self
-                            .target
-                            .is_none_or(|target| target < ScriptTarget::ES2021)
-            }
-            SyntaxKind::BigIntLiteral => true,
-            _ => false,
-        };
         let start = self.children.len();
         for_each_child(self.arena, record, |child| {
             self.children.push(child);
             false
         });
         let end = self.children.len();
-        let mut result = Ok(());
+        let mut structured = false;
+        let mut failure = None;
         let nodes = self.nodes;
         for position in start..end {
             let child = self.children[position];
-            let index = child.index().wrapping_sub(self.base) as usize;
-            let Some(record) = nodes.get(index) else {
-                result = Err(PrinterError::UnknownStatement(child.index()));
+            let Some(record) = nodes.get(child.index().wrapping_sub(self.base) as usize) else {
+                failure = Some(PrinterError::UnknownStatement(child.index()));
                 break;
             };
-            match self.collect(child, record, index) {
+            match self.collect(child, record) {
                 Ok(value) => structured |= value,
                 Err(error) => {
-                    result = Err(error);
+                    failure = Some(error);
                     break;
                 }
             }
         }
         self.children.truncate(start);
-        result?;
-        if structured {
-            self.plan
-                .structured_nodes
-                .insert(TransformNode::new(self.source, node));
+        if let Some(error) = failure {
+            return Err(error);
         }
-        self.memo[index] = if structured { 2 } else { 1 };
+        self.answers.insert(handle, structured);
         Ok(structured)
     }
 }
@@ -1921,32 +1892,76 @@ impl Printer {
         Ok(())
     }
 
-    fn prepare_emission_plan(
-        &mut self,
+    /// A print starts with no registered helpers, no function body and no
+    /// subtree answers.
+    fn start_emission_plan(&mut self) {
+        self.emission_plan = EmissionPlan::default();
+    }
+
+    /// Whether the printer restructures `node` rather than copying its source
+    /// text: a restructured literal ([`literal_is_restructured`]) or a node
+    /// with one in its subtree. A token answers from its own record; a larger
+    /// node walks its subtree once a print.
+    fn is_structured(
+        &self,
         transformation: &TransformationResult<'_>,
-        root: TransformNode,
-    ) -> Result<(), PrinterError> {
-        let syntax = transformation.arena().source(root.source())?.syntax();
-        let record = transformation.arena().node(root)?;
-        let nodes = syntax.arena.nodes();
-        let base = syntax.arena.node_base();
-        let mut walk = EmissionPlanWalk {
-            source: root.source(),
-            base,
+        node: TransformNode,
+    ) -> Result<bool, PrinterError> {
+        let record = transformation.arena().node(node)?;
+        if record.kind.value() <= SyntaxKind::LastToken.value() {
+            return Ok(literal_is_restructured(record, self.options.target));
+        }
+        self.subtree_is_structured(transformation, node, record)
+    }
+
+    #[inline(never)]
+    fn subtree_is_structured(
+        &self,
+        transformation: &TransformationResult<'_>,
+        node: TransformNode,
+        record: &tsc_syntax::nodes::Node,
+    ) -> Result<bool, PrinterError> {
+        let mut answers = self.emission_plan.structured_subtrees.borrow_mut();
+        if let Some(&answer) = answers.get(&node) {
+            return Ok(answer);
+        }
+        let syntax = transformation.arena().source(node.source())?.syntax();
+        StructuredSubtreeWalk {
+            source: node.source(),
+            base: syntax.arena.node_base(),
             arena: &syntax.arena,
-            nodes,
+            nodes: syntax.arena.nodes(),
             target: self.options.target,
-            memo: vec![0; nodes.len()],
-            plan: EmissionPlan::default(),
+            answers: &mut answers,
             children: Vec::new(),
-        };
-        walk.collect(
-            root.node(),
-            record,
-            root.node().index().wrapping_sub(base) as usize,
-        )?;
-        self.emission_plan = walk.plan;
-        Ok(())
+        }
+        .collect(node.node(), record)
+    }
+
+    /// `body` of a function-like in `source` when it is a Block: the node
+    /// that prints as the function's body.
+    fn function_body_block(
+        transformation: &TransformationResult<'_>,
+        source: TransformSourceId,
+        body: NodeId,
+    ) -> Option<TransformNode> {
+        let body = transformation.arena().node_ref(source, body)?;
+        (transformation.arena().node(body).ok()?.kind == SyntaxKind::Block).then_some(body)
+    }
+
+    /// tsgo's `emitSignatureAndBody` -> `emitFunctionBody`: `emit` prints a
+    /// function-like's body, and a Block `body` prints as a function body
+    /// ([`Printer::is_function_body_block`]) until a nested function-like
+    /// takes its own.
+    fn with_function_body<T>(
+        &mut self,
+        body: Option<TransformNode>,
+        emit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = std::mem::replace(&mut self.emission_plan.function_body, body);
+        let result = emit(self);
+        self.emission_plan.function_body = saved;
+        result
     }
 
     /// Print one source file, bundle, standalone node or declaration root
@@ -2055,7 +2070,7 @@ impl Printer {
             None,
             self.carried_generated_names.as_ref(),
         )?;
-        self.prepare_emission_plan(transformation, node)?;
+        self.start_emission_plan();
         self.start_print(transformation);
         // printNode prints into the printer-owned writer. The single-line
         // writer models a caller-owned writer whose owner clears it (the
@@ -2152,7 +2167,7 @@ impl Printer {
         recording: Option<crate::source_map::SourceMapRecordingInputs>,
     ) -> Result<PrintedText, PrinterError> {
         let PreparedSourceFilePrint { source_id, root } = prepared;
-        self.prepare_emission_plan(transformation, root)?;
+        self.start_emission_plan();
         // updateSourceFile marks a forced JSON declaration root as a
         // declaration file. Its synthesized statements use normal declaration
         // printing; only the original JSON value uses the JSON text worker.
@@ -2191,13 +2206,13 @@ impl Printer {
             )
         };
 
-        if transformation
-            .arena()
-            .metadata(root)
-            .and_then(crate::EmitMetadata::original)
-            .is_some()
-            || self.emission_plan.structured_nodes.contains(&root)
-            || self.options.source_file_text_mode == SourceFileTextMode::Canonical
+        if self.options.source_file_text_mode == SourceFileTextMode::Canonical
+            || transformation
+                .arena()
+                .metadata(root)
+                .and_then(crate::EmitMetadata::original)
+                .is_some()
+            || self.is_structured(transformation, root)?
         {
             return self.print_transformed_source_file(
                 transformation,
@@ -3430,12 +3445,13 @@ impl Printer {
     ) -> Result<(), PrinterError> {
         // Retain this validated record across the scope bracket and kind dispatch.
 
+        // A parsed identifier prints its source text (no identifier is
+        // restructured: `literal_is_restructured`).
         if matches!(
             record.kind,
             SyntaxKind::Identifier | SyntaxKind::PrivateIdentifier
         ) && !NodeFlags::from_bits(record.flags).contains(NodeFlags::SYNTHESIZED)
             && record.parent.is_some()
-            && !self.emission_plan.structured_nodes.contains(&node)
             && transformation
                 .arena()
                 .metadata(node)
@@ -8730,7 +8746,7 @@ impl Printer {
         }
         if let Some(body) = data.body {
             writer.write_ascii_space(ascii_text!(" "));
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -8823,7 +8839,7 @@ impl Printer {
         }
         if let Some(body) = data.body {
             writer.write_ascii_space(ascii_text!(" "));
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -8918,7 +8934,7 @@ impl Printer {
                 writer,
             )
         } else {
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -9054,12 +9070,14 @@ impl Printer {
         // modifiers; the emitted construct consists of static + body.
         writer.write_ascii_keyword(ascii_text!("static"));
         writer.write_ascii_space(ascii_text!(" "));
-        self.emit_required_node_with_context(
+        let body = data.body.ok_or(PrinterError::MissingTransformedChild {
+            parent: SyntaxKind::ClassStaticBlockDeclaration,
+            field: "body",
+        })?;
+        self.emit_function_body_with_context(
             transformation,
             node.source(),
-            data.body,
-            SyntaxKind::ClassStaticBlockDeclaration,
-            "body",
+            body,
             expression_context.for_child(ExpressionSyntaxContext::NORMAL),
             writer,
         )
@@ -9242,7 +9260,7 @@ impl Printer {
         )?;
         if let Some(body) = data.body {
             writer.write_ascii_space(ascii_text!(" "));
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -9325,7 +9343,7 @@ impl Printer {
         )?;
         if let Some(body) = data.body {
             writer.write_ascii_space(ascii_text!(" "));
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -9404,7 +9422,7 @@ impl Printer {
         )?;
         if let Some(body) = data.body {
             writer.write_ascii_space(ascii_text!(" "));
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -9483,7 +9501,7 @@ impl Printer {
         )?;
         if let Some(body) = data.body {
             writer.write_ascii_space(ascii_text!(" "));
-            self.emit_node_id_with_context(
+            self.emit_function_body_with_context(
                 transformation,
                 node.source(),
                 body,
@@ -18344,10 +18362,7 @@ impl Printer {
                 .and_then(crate::EmitMetadata::original)
                 .is_some()
                 || NodeFlags::from_bits(record.flags).contains(NodeFlags::SYNTHESIZED)
-                || self
-                    .emission_plan
-                    .structured_nodes
-                    .contains(&expression.handle())
+                || literal_is_restructured(record, self.options.target)
                 || record.parent.is_none();
             let text = if changed {
                 transformation
@@ -20063,6 +20078,28 @@ impl Printer {
         )
     }
 
+    /// A function-like's body: [`Printer::emit_node_id_with_context`] with a
+    /// Block `body` printing as the function body.
+    fn emit_function_body_with_context(
+        &mut self,
+        transformation: &mut TransformationResult<'_>,
+        source: TransformSourceId,
+        body: NodeId,
+        expression_context: EmitContext,
+        writer: &mut TextWriter,
+    ) -> Result<(), PrinterError> {
+        let block = Self::function_body_block(transformation, source, body);
+        self.with_function_body(block, |printer| {
+            printer.emit_node_id_with_context(
+                transformation,
+                source,
+                body,
+                expression_context,
+                writer,
+            )
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_required_node_with_context(
         &mut self,
@@ -21333,8 +21370,8 @@ impl Printer {
             .and_then(crate::EmitMetadata::original)
             .is_some()
             || NodeFlags::from_bits(record.flags).contains(NodeFlags::SYNTHESIZED)
-            || self.emission_plan.structured_nodes.contains(&node)
-            || record.parent.is_none() && record.kind != SyntaxKind::SourceFile)
+            || record.parent.is_none() && record.kind != SyntaxKind::SourceFile
+            || self.is_structured(transformation, node)?)
     }
 
     /// tsgo's `emitExpression(node, precedence)` parentheses around a
@@ -24334,7 +24371,7 @@ impl Printer {
         transformation: &TransformationResult<'_>,
         node: TransformNode,
     ) -> Result<bool, PrinterError> {
-        if self.emission_plan.function_body_blocks.contains(&node) {
+        if self.emission_plan.function_body == Some(node) {
             return Ok(true);
         }
         let original = transformation.arena().get_original_node(node);
