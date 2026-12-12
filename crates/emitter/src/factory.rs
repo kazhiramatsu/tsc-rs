@@ -1604,7 +1604,7 @@ impl TransformArena {
         flags: TransformFlags,
     ) -> Result<TransformFlags, TransformError> {
         let child_flags = flags & !TransformFlags::subtree_exclusions(record.kind);
-        let Some(name) = named_declaration_name(record) else {
+        let Some(name) = record.name_field() else {
             return Ok(child_flags);
         };
         let Some(name) = self.node_ref(source, name) else {
@@ -1658,60 +1658,6 @@ pub(crate) const fn classify_created_token_flags(kind: SyntaxKind) -> TransformF
         SyntaxKind::AccessorKeyword => TransformFlags::CONTAINS_CLASS_FIELDS,
         SyntaxKind::ThisKeyword => TransformFlags::CONTAINS_LEXICAL_THIS,
         _ => TransformFlags::NONE,
-    }
-}
-
-/// The node's observable `name` field (every variant `for_each_observable_field`
-/// reports one for), read directly: this runs once per child of every
-/// classified node.
-fn named_declaration_name(node: &Node) -> Option<NodeId> {
-    match node.data() {
-        NodeData::BindingElement(data) => data.name,
-        NodeData::ClassDeclaration(data) => data.name,
-        NodeData::ClassExpression(data) => data.name,
-        NodeData::Constructor(data) => data.name,
-        NodeData::EnumDeclaration(data) => data.name,
-        NodeData::EnumMember(data) => data.name,
-        NodeData::ExportSpecifier(data) => data.name,
-        NodeData::FunctionDeclaration(data) => data.name,
-        NodeData::FunctionExpression(data) => data.name,
-        NodeData::GetAccessor(data) => data.name,
-        NodeData::ImportAttribute(data) => data.name,
-        NodeData::ImportClause(data) => data.name,
-        NodeData::ImportEqualsDeclaration(data) => data.name,
-        NodeData::ImportSpecifier(data) => data.name,
-        NodeData::InterfaceDeclaration(data) => data.name,
-        NodeData::JSDocCallbackTag(data) => data.name,
-        NodeData::JSDocFunctionType(data) => data.name,
-        NodeData::JSDocLink(data) => data.name,
-        NodeData::JSDocLinkCode(data) => data.name,
-        NodeData::JSDocLinkPlain(data) => data.name,
-        NodeData::JSDocNameReference(data) => data.name,
-        NodeData::JSDocParameterTag(data) => data.name,
-        NodeData::JSDocPropertyTag(data) => data.name,
-        NodeData::JSDocSeeTag(data) => data.name,
-        NodeData::JSDocTypedefTag(data) => data.name,
-        NodeData::JsxAttribute(data) => data.name,
-        NodeData::JsxNamespacedName(data) => data.name,
-        NodeData::MetaProperty(data) => data.name,
-        NodeData::MethodDeclaration(data) => data.name,
-        NodeData::MethodSignature(data) => data.name,
-        NodeData::ModuleDeclaration(data) => data.name,
-        NodeData::NamedTupleMember(data) => data.name,
-        NodeData::NamespaceExport(data) => data.name,
-        NodeData::NamespaceExportDeclaration(data) => data.name,
-        NodeData::NamespaceImport(data) => data.name,
-        NodeData::Parameter(data) => data.name,
-        NodeData::PropertyAccessExpression(data) => data.name,
-        NodeData::PropertyAssignment(data) => data.name,
-        NodeData::PropertyDeclaration(data) => data.name,
-        NodeData::PropertySignature(data) => data.name,
-        NodeData::SetAccessor(data) => data.name,
-        NodeData::ShorthandPropertyAssignment(data) => data.name,
-        NodeData::TypeAliasDeclaration(data) => data.name,
-        NodeData::TypeParameter(data) => data.name,
-        NodeData::VariableDeclaration(data) => data.name,
-        _ => None,
     }
 }
 
