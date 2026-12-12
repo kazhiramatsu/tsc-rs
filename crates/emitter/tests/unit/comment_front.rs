@@ -76,3 +76,34 @@ fn shebangs_unterminated_comments_and_invalid_boundaries_keep_their_ranges() {
     }
     assert_eq!(cursor_work().source_bytes, 0);
 }
+
+#[test]
+fn cached_token_start_respects_shorter_ranges() {
+    for text in [
+        " /* comment */ value",
+        "// comment\r\nnext",
+        "#! /bin/tool\ncode",
+        "<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n",
+        " \u{feff} /* 🙂 */ value",
+    ] {
+        let source = tsc_syntax::parse_source_file("input.ts", text, Default::default(), None);
+        let printer = create_printer(PrinterOptions::new(NewLineKind::LineFeed));
+        let text = source.text();
+        for end in text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .rev()
+        {
+            let range = SourceByteRange::new(0, end as u32, source.positions()).unwrap();
+            let expected = range
+                .without_leading_trivia(text, source.positions())
+                .unwrap();
+            assert_eq!(
+                printer.range_token_start(range, &source).unwrap(),
+                expected.start(),
+                "{text:?} cut at {end}"
+            );
+        }
+    }
+}

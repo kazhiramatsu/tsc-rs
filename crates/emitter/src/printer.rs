@@ -1587,6 +1587,8 @@ impl Printer {
     /// A print entry begins: the failure record of the previous print has
     /// already been promoted, so the new print observes its own failure only.
     fn start_print(&mut self, transformation: &TransformationResult<'_>) {
+        // A new source can reuse the address of text from a previous print.
+        self.token_start_memo.set((0, u32::MAX, 0));
         self.inert_print_hooks = transformation.has_inert_print_hooks();
         self.failure_comment_scope = None;
         self.generated_names_this_print = GeneratedNamesThisPrint::default();
@@ -21542,15 +21544,7 @@ impl Printer {
         let SourceRange::Original(range) = range else {
             return Err(PrinterError::SyntheticNodeWorkerUnavailable(node));
         };
-        // `without_leading_trivia` bounds its scan at the range end (an
-        // empty recovery node stays empty); the memoized unbounded scan
-        // clamped to the end answers the same position.
-        let end = range.end().value();
-        let start = self
-            .token_start(source.text(), range.start().value())
-            .min(end);
-        let range = SourceByteRange::new(start, end, source.positions())?;
-        let start = range.start().value();
+        let start = self.range_token_start(range, source)?.value();
         let end = range.end().value();
         source
             .text()
@@ -21614,35 +21608,7 @@ impl Printer {
         node: TransformNode,
         writer: &mut TextWriter,
     ) -> Result<(), PrinterError> {
-        let source = transformation.arena().source(node.source())?.syntax();
-        let record = transformation.arena().node(node)?;
-        let SourceRange::Original(range) =
-            SourceRange::from_raw(record.pos, record.end, source.positions())?
-        else {
-            return Err(PrinterError::SyntheticNodeWorkerUnavailable(node));
-        };
-        // As in `original_text_without_leading_trivia`: the memoized
-        // unbounded scan clamped to the end is the bounded scan's answer.
-        let end = range.end().value();
-        let start = self
-            .token_start(source.text(), range.start().value())
-            .min(end);
-        let trimmed = SourceByteRange::new(start, end, source.positions())?;
-        debug_assert_eq!(
-            range
-                .without_leading_trivia(source.text(), source.positions())
-                .ok(),
-            Some(trimmed)
-        );
-        let start = trimmed.start().value() as usize;
-        let end = trimmed.end().value() as usize;
-        let slice = source
-            .text()
-            .get(start..end)
-            .ok_or(PrinterError::InvalidTextSlice {
-                start: u32::try_from(start).expect("source position exceeds u32"),
-                end: u32::try_from(end).expect("source position exceeds u32"),
-            })?;
+        let slice = self.original_slice_without_leading_trivia(transformation, node)?;
         // getTextOfNodeFromSourceText: the text of a node in a JSDoc type
         // expression loses the leading `*` of each comment line.
         if (slice.starts_with('*') || slice.contains(['\n', '\r']))
@@ -24910,33 +24876,46 @@ impl Printer {
         Ok(())
     }
 
-    /// [`CommentSourceRange::leading_trivia_end`] through the token-start
-    /// memo: a node and its first descendants share a full start, so their
-    /// comment phases ask for one token start several times. The bounded
-    /// scan stops at the range end; the unbounded memoized scan clamped to
-    /// it gives the same position.
+    /// A node and its first descendants often share the same full start.
+    /// Reuse the scan for that start only if it fits in this node's range.
+    /// An end between the two bytes of `/*`, for example, leaves a slash
+    /// token in a bounded scan even though the full scan sees a comment.
+    fn range_token_start(
+        &self,
+        range: SourceByteRange,
+        source: &tsc_syntax::SourceFile,
+    ) -> Result<SourceBytePosition, SourcePositionError> {
+        let end = range.end().value();
+        if end as usize <= source.text().len() {
+            if range.start() == range.end() {
+                return Ok(range.start());
+            }
+            let token = self.token_start(source.text(), range.start().value());
+            if token <= end {
+                let position = SourceBytePosition::new(token, source.positions())?;
+                debug_assert_eq!(
+                    range
+                        .without_leading_trivia(source.text(), source.positions())?
+                        .start(),
+                    position
+                );
+                return Ok(position);
+            }
+        }
+        Ok(range
+            .without_leading_trivia(source.text(), source.positions())?
+            .start())
+    }
+
     fn comment_range_code_start(
         &self,
         range: CommentSourceRange,
         source: &tsc_syntax::SourceFile,
     ) -> Result<Option<SourceBytePosition>, PrinterError> {
-        let (start, end) = match range {
-            CommentSourceRange::Original(range) => (range.start().value(), range.end().value()),
-            CommentSourceRange::StartOnly(start) => (start.value(), source.positions().byte_len()),
-            CommentSourceRange::Synthesized | CommentSourceRange::EndOnly(_) => return Ok(None),
-        };
-        let code_start = SourceBytePosition::new(
-            self.token_start(source.text(), start).min(end),
-            source.positions(),
-        )?;
-        debug_assert_eq!(
-            range
-                .leading_trivia_end(source.text(), source.positions())
-                .ok()
-                .flatten(),
-            Some(code_start)
-        );
-        Ok(Some(code_start))
+        match range {
+            CommentSourceRange::Original(range) => Ok(Some(self.range_token_start(range, source)?)),
+            _ => Ok(range.leading_trivia_end(source.text(), source.positions())?),
+        }
     }
 
     /// `skip_trivia(text, position)` through the one-entry memo.
