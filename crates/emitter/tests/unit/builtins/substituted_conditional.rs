@@ -8,12 +8,19 @@ struct NamespaceLineResolver {
 
 impl NamespaceLineResolver {
     fn new(parsed: &tsc_syntax::SourceFile) -> Self {
-        let container = parsed.arena.node_ids().find(|id| {
-            matches!(
-                parsed.arena.node(*id).kind,
-                SyntaxKind::ModuleDeclaration | SyntaxKind::EnumDeclaration
-            )
-        });
+        // The nested namespace fixture refers to the outer export. Map
+        // even the same spelling outside it to that container so a scope
+        // leaking into the next statement would be visible in the JS.
+        let container = parsed
+            .arena
+            .node_ids()
+            .filter(|id| {
+                matches!(
+                    parsed.arena.node(*id).kind,
+                    SyntaxKind::ModuleDeclaration | SyntaxKind::EnumDeclaration
+                )
+            })
+            .max_by_key(|id| parsed.arena.node(*id).parent == Some(parsed.root));
         let references = parsed
             .arena
             .node_ids()
@@ -153,6 +160,8 @@ fn substituted_expression_line_breaks_match_pinned_tsgo() {
         case!("n-plain-conditional"),
         case!("u-namespace-binary"),
         case!("v-enum-conditional"),
+        case!("scope"),
+        case!("enum-scope"),
     ] {
         let parsed = parse_source_file(name, text, ParseOptions::default(), None);
         let resolver = NamespaceLineResolver::new(&parsed);

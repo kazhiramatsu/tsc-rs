@@ -282,8 +282,6 @@ pub fn transform_type_script<'resolver>(
         project_parameter_properties_for_class_fields: true,
         namespace_container_names: BTreeMap::new(),
         enum_container_names: BTreeMap::new(),
-        active_namespace_emit_depth: 0,
-        active_enum_emit_depth: 0,
     })
 }
 
@@ -367,8 +365,6 @@ struct TypeScriptTransformer<'resolver> {
     /// wrapper surgery (upstream `promoteToIIFE`, `_tsc.js:94436`).
     namespace_container_names: BTreeMap<TransformNode, Box<str>>,
     enum_container_names: BTreeMap<TransformNode, Box<str>>,
-    active_namespace_emit_depth: usize,
-    active_enum_emit_depth: usize,
 }
 
 impl Transformer for TypeScriptTransformer<'_> {
@@ -475,6 +471,7 @@ impl Transformer for TypeScriptTransformer<'_> {
                 transformer: self,
                 source,
                 nodes,
+                scope: ReferenceScope::default(),
             };
             let transformed = references.visit(transformed)?;
             references
@@ -488,78 +485,26 @@ impl Transformer for TypeScriptTransformer<'_> {
     fn dispose(&mut self) {
         self.namespace_container_names.clear();
         self.enum_container_names.clear();
-        self.active_namespace_emit_depth = 0;
-        self.active_enum_emit_depth = 0;
     }
 }
 
+/// Substitutions depend only on whether each kind of container encloses
+/// the reference. Save and restore this pair across a child visit so leaving
+/// a nested container needs no second lookup of its original declaration.
+#[derive(Clone, Copy, Default)]
+struct ReferenceScope {
+    namespace: bool,
+    enumeration: bool,
+}
+
 impl TypeScriptTransformer<'_> {
-    fn substitute_reference(
-        &mut self,
-        context: &mut TransformationContext,
-        hint: EmitHint,
-        node: TransformNode,
-    ) -> Result<TransformNode, TransformError> {
-        if self.active_namespace_emit_depth == 0 && self.active_enum_emit_depth == 0 {
-            return Ok(node);
-        }
-        match context.arena().node(node)?.data() {
-            NodeData::Identifier(_) if hint == EmitHint::Expression => self
-                .try_substitute_exported_name(context, node)
-                .map(|substitute| substitute.unwrap_or(node)),
-            NodeData::ShorthandPropertyAssignment(data)
-                if self.active_namespace_emit_depth != 0 =>
-            {
-                self.substitute_namespace_shorthand(context, node, data)
-            }
-            _ => Ok(node),
-        }
-    }
-
-    fn enter_container(
-        &mut self,
-        context: &TransformationContext,
-        _hint: EmitHint,
-        node: TransformNode,
-    ) -> Result<(), TransformError> {
-        let original = context.arena().get_original_node(node);
-        if self.namespace_container_names.contains_key(&original) {
-            self.active_namespace_emit_depth += 1;
-        }
-        if self.enum_container_names.contains_key(&original) {
-            self.active_enum_emit_depth += 1;
-        }
-        Ok(())
-    }
-
-    fn exit_container(
-        &mut self,
-        context: &TransformationContext,
-        _hint: EmitHint,
-        node: TransformNode,
-    ) -> Result<(), TransformError> {
-        let original = context.arena().get_original_node(node);
-        if self.namespace_container_names.contains_key(&original) {
-            self.active_namespace_emit_depth = self
-                .active_namespace_emit_depth
-                .checked_sub(1)
-                .expect("namespace emit notifications are balanced");
-        }
-        if self.enum_container_names.contains_key(&original) {
-            self.active_enum_emit_depth = self
-                .active_enum_emit_depth
-                .checked_sub(1)
-                .expect("enum emit notifications are balanced");
-        }
-        Ok(())
-    }
-
     /// tsc-port: trySubstituteNamespaceExportedName @6.0.3
     /// tsc-hash: a3e2a75d1877f53a89aa08f61a487e83adabeba271208dfd8a7c99f1e96ab102
     /// tsc-span: _tsc.js:95798-95816
     fn try_substitute_exported_name(
         &self,
         context: &mut TransformationContext,
+        scope: ReferenceScope,
         node: TransformNode,
     ) -> Result<Option<TransformNode>, TransformError> {
         if context
@@ -579,11 +524,13 @@ impl TypeScriptTransformer<'_> {
             return Ok(None);
         };
         let container = TransformNode::new(node.source(), container.node());
-        let Some(container_name) = (self.active_namespace_emit_depth != 0)
+        let Some(container_name) = scope
+            .namespace
             .then(|| self.namespace_container_names.get(&container))
             .flatten()
             .or_else(|| {
-                (self.active_enum_emit_depth != 0)
+                scope
+                    .enumeration
                     .then(|| self.enum_container_names.get(&container))
                     .flatten()
             })
@@ -655,6 +602,7 @@ impl TypeScriptTransformer<'_> {
     fn substitute_namespace_shorthand(
         &self,
         context: &mut TransformationContext,
+        scope: ReferenceScope,
         original: TransformNode,
         data: tsc_syntax::nodes::ShorthandPropertyAssignmentData,
     ) -> Result<TransformNode, TransformError> {
@@ -664,7 +612,7 @@ impl TypeScriptTransformer<'_> {
         else {
             return Ok(original);
         };
-        let Some(exported_name) = self.try_substitute_exported_name(context, name)? else {
+        let Some(exported_name) = self.try_substitute_exported_name(context, scope, name)? else {
             return Ok(original);
         };
         let initializer = if let Some(default_value) = data.object_assignment_initializer {
@@ -723,9 +671,10 @@ impl TypeScriptTransformer<'_> {
 /// that the type-erasure visitor correctly left unchanged.
 struct NamespaceReferenceVisitor<'context, 'transformer, 'resolver> {
     context: &'context mut TransformationContext,
-    transformer: &'transformer mut TypeScriptTransformer<'resolver>,
+    transformer: &'transformer TypeScriptTransformer<'resolver>,
     source: TransformSourceId,
     nodes: NodeMemo<NodeId>,
+    scope: ReferenceScope,
 }
 
 impl NamespaceReferenceVisitor<'_, '_, '_> {
@@ -733,39 +682,90 @@ impl NamespaceReferenceVisitor<'_, '_, '_> {
         if let Some(mapped) = self.nodes.get(&node.node()) {
             return Ok(TransformNode::new(self.source, *mapped));
         }
-        self.transformer
-            .enter_container(self.context, EmitHint::Unspecified, node)?;
-        let result = (|| {
-            let record = self.context.arena().node(node)?;
-            let skip_substitution = self
-                .context
-                .arena()
-                .metadata(node)
-                .is_some_and(|metadata| metadata.flags().contains(EmitFlags::NO_SUBSTITUTION));
-            let non_reference = is_non_reference_identifier_node(self.context.arena(), node)?
-                || record.parent.and_then(|parent| self.context.arena().node_ref(self.source, parent))
-                    .and_then(|parent| self.context.arena().node(parent).ok())
-                    .is_some_and(|parent| matches!(parent.data(),
-                        NodeData::ShorthandPropertyAssignment(data) if data.name == Some(node.node())));
-            if record.kind == SyntaxKind::Identifier && !non_reference && !skip_substitution {
-                return self.transformer.substitute_reference(
-                    self.context,
-                    EmitHint::Expression,
-                    node,
-                );
-            }
-            let updated = update_children_lazily(self, node)?;
-            if skip_substitution {
-                Ok(updated)
-            } else {
-                self.transformer
-                    .substitute_reference(self.context, EmitHint::Unspecified, updated)
-            }
-        })();
-        self.transformer
-            .exit_container(self.context, EmitHint::Unspecified, node)?;
+        let arena = self.context.arena();
+        let kind = arena.node(node)?.kind;
+        let metadata = arena.metadata(node);
+        let skip_substitution =
+            metadata.is_some_and(|metadata| metadata.flags().contains(EmitFlags::NO_SUBSTITUTION));
+        let outer = self.scope;
+        // Only the two declaration kinds can be keys. A lowered statement
+        // (or any other clone) can still name one via its original chain.
+        if metadata.and_then(crate::EmitMetadata::original).is_some()
+            || matches!(
+                kind,
+                SyntaxKind::ModuleDeclaration | SyntaxKind::EnumDeclaration
+            )
+        {
+            let original = arena.get_original_node(node);
+            self.scope.namespace |= self
+                .transformer
+                .namespace_container_names
+                .contains_key(&original);
+            self.scope.enumeration |= self
+                .transformer
+                .enum_container_names
+                .contains_key(&original);
+        }
+        let result = self.visit_in_scope(node, kind, skip_substitution);
+        self.scope = outer;
         let updated = result?;
         self.nodes.insert(node.node(), updated.node());
+        Ok(updated)
+    }
+
+    fn visit_in_scope(
+        &mut self,
+        node: TransformNode,
+        kind: SyntaxKind,
+        skip_substitution: bool,
+    ) -> Result<TransformNode, TransformError> {
+        if kind == SyntaxKind::Identifier {
+            let arena = self.context.arena();
+            let active = self.scope.namespace || self.scope.enumeration;
+            // An identifier has no child slots. Outside both containers
+            // substitution is the identity, and an unchanged complete leaf
+            // already has the flags that update_children_lazily would give it.
+            if !active && arena.transform_flags_complete(node) {
+                return Ok(node);
+            }
+            if !skip_substitution && !is_non_reference_identifier_node(arena, node)? {
+                // A shorthand's name is rewritten with its containing property.
+                let shorthand_name = arena
+                    .node(node)?
+                    .parent
+                    .and_then(|parent| arena.node_ref(self.source, parent))
+                    .and_then(|parent| arena.node(parent).ok())
+                    .is_some_and(|parent| matches!(parent.data(),
+                        NodeData::ShorthandPropertyAssignment(data) if data.name == Some(node.node())));
+                if !shorthand_name {
+                    if !active {
+                        return Ok(node);
+                    }
+                    return Ok(self
+                        .transformer
+                        .try_substitute_exported_name(self.context, self.scope, node)?
+                        .unwrap_or(node));
+                }
+            }
+        }
+        // Other nodes still need their ordinary update, even outside a
+        // container (e.g. to normalize an embedded statement).
+        let updated = update_children_lazily(self, node)?;
+        if !skip_substitution
+            && self.scope.namespace
+            && kind == SyntaxKind::ShorthandPropertyAssignment
+        {
+            if let NodeData::ShorthandPropertyAssignment(data) =
+                self.context.arena().node(updated)?.data()
+            {
+                return self.transformer.substitute_namespace_shorthand(
+                    self.context,
+                    self.scope,
+                    updated,
+                    data,
+                );
+            }
+        }
         Ok(updated)
     }
 }
