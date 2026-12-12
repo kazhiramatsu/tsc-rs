@@ -18205,14 +18205,11 @@ fn flag_propagation_plan(
         let id = NodeId::new(base + index as u32);
         children.clear();
         let record = syntax.arena.node(id);
+        // The generated walk already expands every child array (including
+        // JSDoc node lists). Visiting the arrays again would duplicate each
+        // element's edge, including entries in additional_parents.
         for_each_child(&syntax.arena, record, |child| {
             children.push(child);
-            false
-        });
-        for_each_child_array(record, |array| {
-            if syntax.arena.contains_array(array) {
-                children.extend(syntax.arena.node_array(array).nodes.iter().copied());
-            }
             false
         });
         for &child in &children {

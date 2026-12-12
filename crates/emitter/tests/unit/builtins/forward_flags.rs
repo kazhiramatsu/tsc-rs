@@ -234,3 +234,39 @@ fn initial_classification_keeps_seeded_identifier_semantics() {
         );
     }
 }
+
+#[test]
+fn each_array_occurrence_adds_just_one_edge_to_a_non_primary_parent() {
+    use tsc_syntax::{NodeData, SyntaxKind};
+    let mut file = parse_source_file(
+        "shared.ts",
+        "[this]; [0];",
+        ParseOptions {
+            node_id_base: 1000,
+            node_array_id_base: 200,
+            ..Default::default()
+        },
+        None,
+    );
+    let arrays: Vec<_> = file
+        .arena
+        .node_ids()
+        .filter(|&id| file.arena.node(id).kind == SyntaxKind::ArrayLiteralExpression)
+        .collect();
+    let first = file
+        .arena
+        .node(arrays[0])
+        .as_array_literal_expression()
+        .unwrap();
+    let child = file.arena.node_array(first.elements.unwrap()).nodes[0];
+    // Reuse the array, leaving the child's recorded parent unchanged.
+    file.arena
+        .set_data(arrays[1], NodeData::ArrayLiteralExpression(first));
+    let mut arena = TransformArena::new();
+    let source = arena.add_source(&file, None);
+    let plan = super::flag_propagation_plan(&arena, source, file.root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.additional_parents[&child], [arrays[1]]);
+    compare(arena, source, "two parents sharing an array");
+}
