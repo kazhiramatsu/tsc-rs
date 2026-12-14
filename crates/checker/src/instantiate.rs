@@ -268,7 +268,7 @@ impl MapperStore {
         parameters: tsc_types::TypeListId,
         this_type: TypeId,
     ) -> MapperList {
-        let slot = this_type.index() as usize % self.reference_sources.len();
+        let slot = this_type.position() as usize % self.reference_sources.len();
         if let Some((params, last, list)) = self.reference_sources[slot] {
             if (params, last) == (parameters, this_type) {
                 debug_assert_eq!(
@@ -755,7 +755,7 @@ impl<'a> CheckerState<'a> {
         if sources.len() == 1 {
             return self.make_unary_type_mapper(sources[0], targets[0]);
         }
-        let slot = root.index() as usize % self.mappers.conditional_sources.len();
+        let slot = root.position() as usize % self.mappers.conditional_sources.len();
         let sources = match self.mappers.conditional_sources[slot] {
             Some((id, list)) if id == root => {
                 debug_assert_eq!(list.types(), sources);
@@ -839,15 +839,19 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getMappedType @6.0.3
     /// tsc-hash: 1de145bdc6a4fc936f2d547c707305081eede73870da72023bc151fa83e65252
     /// tsc-span: _tsc.js:63327-63358
-    #[inline]
+    #[inline(always)]
     fn map_type_with_mapper(&mut self, ty: TypeId, mapper: MapperId) -> CheckResult<TypeId> {
         self.profile_ops[crate::line_profile::OP_MAPPED] += 1;
-        // Consume the arena projection here so the dispatch only
-        // reads the operands needed by this mapper.
+        if MapperStore::is_direct(mapper) {
+            return Ok(self.map_with_direct_mapper(ty, self.mappers.get(mapper)));
+        }
+        self.map_indirect_type(ty, mapper)
+    }
+
+    /// Recursive, deferred and function mappers can enter the checker again.
+    #[inline(never)]
+    fn map_indirect_type(&mut self, ty: TypeId, mapper: MapperId) -> CheckResult<TypeId> {
         match self.mappers.get(mapper) {
-            direct @ (TypeMapper::Simple { .. } | TypeMapper::Array { .. }) => {
-                Ok(self.map_with_direct_mapper(ty, direct))
-            }
             TypeMapper::Composite { mapper1, mapper2 } => {
                 self.apply_composite_mapper(ty, mapper1, mapper2)
             }
@@ -2442,9 +2446,9 @@ impl<'a> CheckerState<'a> {
         self.instantiation_count += 1;
         // A simple or array mapper reads its sources and targets directly.
         // No nested check can observe this instantiation's stack entry or a
-        // new mapper scope. Keep the limit, counts and any enclosing scope's
-        // lookup and publication common to both paths.
-        let result = if self
+        // new mapper scope, nor insert an answer between our lookup and
+        // publication. A recursive instantiation may have done so.
+        if self
             .tables
             .flags_of(ty)
             .intersects(TypeFlags::TYPE_PARAMETER)
@@ -2453,19 +2457,21 @@ impl<'a> CheckerState<'a> {
             perf::bump(PerfCounter::InstantiateTypeWorkerCalls);
             let parameter = self.get_non_distributed_type_parameter(ty);
             self.profile_ops[crate::line_profile::OP_MAPPED] += 1;
-            Ok(self.map_with_direct_mapper(parameter, self.mappers.get(mapper)))
-        } else {
-            if index.is_none() {
-                self.push_active_mapper(mapper);
+            let value = self.map_with_direct_mapper(parameter, self.mappers.get(mapper));
+            if let Some(active) = index {
+                self.active_type_mappers_caches[active].insert_after_miss(key, value);
             }
-            self.instantiation_stack.push(ty);
-            let result = self.instantiate_type_worker(ty, mapper, alias);
-            if index.is_none() {
-                self.pop_active_mapper();
-            }
-            self.instantiation_stack.pop();
-            result
-        };
+            return Ok(value);
+        }
+        if index.is_none() {
+            self.push_active_mapper(mapper);
+        }
+        self.instantiation_stack.push(ty);
+        let result = self.instantiate_type_worker(ty, mapper, alias);
+        if index.is_none() {
+            self.pop_active_mapper();
+        }
+        self.instantiation_stack.pop();
         if let (Ok(value), Some(active)) = (&result, index) {
             self.active_type_mappers_caches[active].insert(key, *value);
         }
@@ -2583,6 +2589,7 @@ impl<'a> CheckerState<'a> {
     /// tsc-span: _tsc.js:63717-63795
     ///
     /// Index/IndexedAccess/ReverseMapped/Conditional/Substitution are live.
+    #[inline(always)]
     fn instantiate_type_worker(
         &mut self,
         ty: TypeId,

@@ -816,7 +816,8 @@ impl<'a> CheckerState<'a> {
     /// front of their links (see [`ConditionalBranchSlot`]).
     #[inline]
     fn cached_conditional_branches(&self, ty: TypeId) -> ConditionalBranchSlot {
-        let slot = self.conditional_branches[ty.index() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
+        let slot =
+            self.conditional_branches[ty.position() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
         if slot.ty == Some(ty) {
             slot
         } else {
@@ -831,7 +832,7 @@ impl<'a> CheckerState<'a> {
         false_type: Option<TypeId>,
     ) {
         let slot =
-            &mut self.conditional_branches[ty.index() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
+            &mut self.conditional_branches[ty.position() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
         if slot.ty != Some(ty) {
             *slot = ConditionalBranchSlot {
                 ty: Some(ty),

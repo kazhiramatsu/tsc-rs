@@ -4864,6 +4864,7 @@ impl<'a> CheckerState<'a> {
 
     /// Outer None means the type requires normal member resolution. Inner
     /// None is a completed lookup whose name was absent.
+    #[inline(always)]
     pub(crate) fn deferred_reference_property(
         &mut self,
         ty: TypeId,
@@ -8656,9 +8657,9 @@ impl<'a> CheckerState<'a> {
     /// modules and aliases keep their owning-stage escapes.
     /// Deferred union/intersection properties are forced before every other
     /// synthetic-property flavor, matching tsc's dispatch order.
-    /// A resolved `links.type` answers inline — every kind's getter returns
-    /// it first (tsc `links.type ??= ...`) — and the worker dispatches the
-    /// rest by kind.
+    /// A resolved `links.type` answers inline (tsc `links.type ??= ...`).
+    /// Only misses reach the worker. Its private arms can use that
+    /// result until the first call which could enter resolution again.
     #[inline(always)]
     pub fn get_type_of_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
         perf::bump(PerfCounter::TypeOfSymbolQueries);
@@ -8705,12 +8706,13 @@ impl<'a> CheckerState<'a> {
             return self.get_type_of_instantiated_symbol(symbol);
         }
         if check_flags.intersects(CheckFlags::MAPPED) {
-            return self.get_type_of_mapped_symbol(symbol);
+            return self.resolve_mapped_symbol_type(symbol);
         }
         if check_flags.intersects(CheckFlags::REVERSE_MAPPED) {
             return self.get_type_of_reverse_mapped_symbol(symbol);
         }
-        let flags = self.symbol_flags(symbol);
+        let record = self.binder.symbol(symbol);
+        let flags = record.flags;
         // tsgo getTypeOfSymbol (TypeScript 7.1) asks the accessor arm before
         // the variable/property arm: a symbol merging a property with
         // accessors (duplicate class elements) types as its accessors.
@@ -8718,7 +8720,11 @@ impl<'a> CheckerState<'a> {
             return self.get_type_of_accessors(symbol);
         }
         if flags.intersects(SymbolFlags::VARIABLE | SymbolFlags::PROPERTY) {
-            return self.get_type_of_variable_or_parameter_or_property(symbol);
+            return self.get_type_of_variable_or_parameter_or_property(
+                symbol,
+                flags,
+                record.value_declaration,
+            );
         }
         if flags.intersects(
             SymbolFlags::FUNCTION
@@ -8776,13 +8782,12 @@ impl<'a> CheckerState<'a> {
     /// tsc-hash: bca6952ac584e603f918e452cf4d62b8961e15a864ea1d7c33db9b376e6cca13
     /// tsc-span: _tsc.js:68427-68433
     fn get_type_of_reverse_mapped_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            perf::bump(PerfCounter::TypeOfSymbolHits);
-            return Ok(cached);
-        }
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
         let cold = self.links.symbol_cold();
         let resolved = self
             .infer_reverse_mapped_type(
@@ -8813,18 +8818,16 @@ impl<'a> CheckerState<'a> {
     /// tsc-hash: 00fcbdb7ebbb16d38d4a3e87f4221eaba62ee68a83e3d1f842b1340d457bb476
     /// tsc-span: _tsc.js:56885-56888
     fn get_type_of_instantiated_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            perf::bump(PerfCounter::TypeOfSymbolHits);
-            return Ok(cached);
-        }
-        let target = self
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
+        let (target, mapper) = self
             .links
-            .read_symbol(symbol, |links| links.target)
-            .expect("Instantiated check flag implies links.target");
-        let mapper = self.links.read_symbol(symbol, |links| links.mapper);
+            .read_symbol(symbol, |links| (links.target, links.mapper));
+        let target = target.expect("Instantiated check flag implies links.target");
         let target_type = self.get_type_of_symbol(target)?;
         let instantiated = self.instantiate_type(target_type, mapper)?;
         // tsc `links.type || (links.type = ...)` assigns AFTER the RHS
@@ -8869,18 +8872,19 @@ impl<'a> CheckerState<'a> {
     fn get_type_of_variable_or_parameter_or_property(
         &mut self,
         symbol: SymbolId,
+        flags: SymbolFlags,
+        declaration: Option<NodeId>,
     ) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            perf::bump(PerfCounter::TypeOfSymbolHits);
-            return Ok(cached);
-        }
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
         // 56643-56645: Prototype symbols (the class static `prototype`
         // export) type ahead of the valueDeclaration assert and the
         // resolution stack.
-        if self.symbol_flags(symbol).intersects(SymbolFlags::PROTOTYPE) {
+        if flags.intersects(SymbolFlags::PROTOTYPE) {
             let resolved = self.get_type_of_prototype_property(symbol)?;
             if let Some(already) = self
                 .links
@@ -8896,7 +8900,6 @@ impl<'a> CheckerState<'a> {
             );
             return Ok(resolved);
         }
-        let declaration = self.binder.symbol(symbol).value_declaration;
         if let Some(declaration) = declaration {
             if self.kind_of(declaration) == SyntaxKind::SourceFile
                 && self
@@ -10697,6 +10700,7 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getTypeOfParameter @6.0.3
     /// tsc-hash: 94d4e1585e05140cd7efeea51c3ce5d865e1405c5c3e290d5d6fec5cc3af1171
     /// tsc-span: _tsc.js:78111-78120
+    #[inline(always)]
     pub fn get_type_of_parameter(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
         let declared = self.get_type_of_symbol(symbol)?;
         if !self.tables.strict_null_checks {
@@ -10708,7 +10712,7 @@ impl<'a> CheckerState<'a> {
         // Different instantiations often use the same declaration. Read
         // the current symbol and its type each time. Only the syntax of
         // the declaration is immutable, including across speculation.
-        let slot = declaration.index() as usize % self.required_parameters.len();
+        let slot = declaration.position() as usize % self.required_parameters.len();
         if self.required_parameters[slot] == Some(declaration) {
             debug_assert!(!self.has_optional_parameter_syntax(declaration));
             return Ok(declared);

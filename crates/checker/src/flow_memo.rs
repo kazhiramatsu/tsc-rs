@@ -23,8 +23,9 @@ const TABLE_SLOTS: usize = 1 << 12;
 pub(crate) const UNTAINTED: u32 = u32::MAX;
 /// Instantiated, began under an active mapper, or created an identity.
 pub(crate) const FLAG_EFFECTS: u8 = 1;
-/// Consulted the expression flow cache, including a miss or absent cache.
-/// The answer depends on its epoch.
+/// A real lookup (including a miss) or a replay that could hide one.
+/// Shared-flow and inference consumers need this conservative flag even
+/// when a memoized answer itself has no expression-cache dependency.
 pub(crate) const FLAG_TYPE_CACHE: u8 = 2;
 /// May have reset the per-entry instantiation count.
 pub(crate) const FLAG_COUNT_RESET: u8 = 4;
@@ -35,6 +36,8 @@ struct Regs {
     reference: u32,
     height: u16,
     flags: u8,
+    // A lookup, a shared dependency or a replay bound to this epoch.
+    epoch_bound: bool,
 }
 
 const FRESH_REGS: Regs = Regs {
@@ -42,6 +45,7 @@ const FRESH_REGS: Regs = Regs {
     reference: UNTAINTED,
     height: 0,
     flags: 0,
+    epoch_bound: false,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -66,6 +70,7 @@ pub(crate) struct FrameTaint {
     pub(crate) transient: u32,
     pub(crate) reference: u32,
     pub(crate) flags: u8,
+    epoch_bound: bool,
 }
 
 /// A reference query's immutable identity, including its owning flow file.
@@ -375,12 +380,14 @@ impl FlowMemo {
                 UNTAINTED
             },
             flags: r.flags,
+            epoch_bound: r.epoch_bound,
         };
         self.regs = Regs {
             transient: r.transient.min(frame.saved.transient),
             reference: r.reference.min(frame.saved.reference),
             height: r.height.max(frame.saved.height),
             flags: r.flags | frame.saved.flags,
+            epoch_bound: r.epoch_bound | frame.saved.epoch_bound,
         };
         (taint, r.height, r.flags)
     }
@@ -401,6 +408,20 @@ impl FlowMemo {
     #[inline]
     pub(crate) fn add_flags(&mut self, flags: u8) {
         self.regs.flags |= flags;
+        self.regs.epoch_bound |= flags & FLAG_TYPE_CACHE != 0;
+    }
+
+    /// A complete answer with epoch zero is usable in any expression
+    /// cache. Reusing it introduces no dependency on the current cache.
+    /// Keep its full flags for inference and shared-flow consumers: the
+    /// uncached walk could take a warmer path. Any lookup in this walk
+    /// (even an absent cache) still binds it and all enclosing frames.
+    #[cfg(any(test, not(feature = "flow-memo-shadow")))]
+    #[inline]
+    fn replay(&mut self, hit: MemoHit) {
+        self.raise_height(hit.height);
+        self.regs.flags |= hit.flags;
+        self.regs.epoch_bound |= hit.epoch != 0;
     }
 
     #[inline]
@@ -475,6 +496,7 @@ impl FlowMemo {
                 UNTAINTED
             },
             flags: self.regs.flags | counter_flags(frame.counters, counters),
+            epoch_bound: self.regs.epoch_bound,
         }
     }
 
@@ -693,7 +715,7 @@ impl SharedFlowState {
                 .iter()
                 .find(|entry| entry.flow == flow)
         };
-        let found = if self.query_mask & (1 << (flow.index() % 64)) == 0 {
+        let found = if self.query_mask & (1 << (flow.position() % 64)) == 0 {
             None
         } else {
             scan()
@@ -722,7 +744,7 @@ impl SharedFlowState {
             self.last_unsafe = self.records.len() + 1;
         }
         self.records.push(shared);
-        self.query_mask |= 1 << (shared.flow.index() % 64);
+        self.query_mask |= 1 << (shared.flow.position() % 64);
     }
 
     #[inline]
@@ -961,8 +983,7 @@ impl CheckerState<'_> {
         }
         #[cfg(not(feature = "flow-memo-shadow"))]
         {
-            self.flow_memo.raise_height(hit.height);
-            self.flow_memo.add_flags(hit.flags);
+            self.flow_memo.replay(hit);
             Some((FlowType::Type(hit.ty), ends_iteration))
         }
     }
@@ -1012,13 +1033,12 @@ impl CheckerState<'_> {
             let hit = MemoHit {
                 ty: result.as_ref().expect("successful flow result").get_type(),
                 height,
-                // Cache misses affect the executed path too. Bind those
-                // answers to the epoch, while a walk that never consulted
-                // the expression cache can survive its scoped reset.
-                epoch: if taint.flags & FLAG_TYPE_CACHE == 0 {
-                    0
-                } else {
+                // An independent sub-walk can include other independent
+                // answers. A single bound input makes the whole walk bound.
+                epoch: if taint.epoch_bound {
                     self.flow_memo.type_cache_epoch
+                } else {
+                    0
                 },
                 // Keep conservative dependency propagation on replacement:
                 // later warm paths may consult an expression-cache entry.

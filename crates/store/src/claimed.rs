@@ -33,7 +33,9 @@ pub const DECLARATION_ITEM_REGION: usize = FIRST_RECORD_REGION + 22;
 pub const FLOW_NODE_REGION: usize = FIRST_RECORD_REGION + 23;
 /// A flow label's antecedents (S10): `Tagged<FlowId, 39>` spans.
 pub const FLOW_ITEM_REGION: usize = FIRST_RECORD_REGION + 24;
-pub const RECORD_REGION_END: usize = FIRST_RECORD_REGION + 25;
+/// Symbols of the bound nodes of a source, in node order.
+pub const NODE_SYMBOL_REGION: usize = FIRST_RECORD_REGION + 25;
+pub const RECORD_REGION_END: usize = FIRST_RECORD_REGION + 26;
 
 /// A `T` stored in region `R` as well as (or instead of) its own: a second
 /// list of the same zero-valid record type, read back as `&[T]` through
@@ -55,6 +57,72 @@ pub fn slice_tagged<T: StoreRecord, const R: usize>(position: u32, len: u32) -> 
     // SAFETY: Tagged<T, R> is repr(transparent) over T: a slice of it is a
     // slice of T with the same address, length and validity.
     unsafe { std::slice::from_raw_parts(tagged.as_ptr().cast::<T>(), tagged.len()) }
+}
+
+/// A single slice in a fresh room of a typed region. The owner scrubs
+/// the records before the room can be reused. A clone, like a cloned
+/// StoreVec, is a private copy and never republishes the positions.
+pub struct ClaimedSlice<T: StoreRecord + Copy> {
+    records: StoreVec<T>,
+    lease: Option<Room<T>>,
+}
+
+impl<T: StoreRecord + Copy> ClaimedSlice<T> {
+    pub fn new(items: &[T]) -> Self {
+        assert!(
+            (FIRST_RECORD_REGION..crate::REGIONS).contains(&T::REGION)
+                && T::REGION != crate::recycle::SCRATCH_WORD_REGION
+        );
+        if items.is_empty() {
+            return Self {
+                records: StoreVec::new(),
+                lease: None,
+            };
+        }
+        let len = u32::try_from(items.len()).expect("too many records");
+        let lease = Room::<T>::new(len);
+        let mut records = StoreVec::claim(lease.start, len);
+        records.copy_from_slice(items);
+        Self {
+            records,
+            lease: Some(lease),
+        }
+    }
+
+    pub fn position(&self) -> Option<u32> {
+        self.lease.as_ref().map(|lease| lease.start)
+    }
+
+    pub fn records(&self) -> &[T] {
+        &self.records
+    }
+
+    pub fn records_mut(&mut self) -> &mut [T] {
+        &mut self.records
+    }
+
+    pub fn published_span(&self) -> Option<(usize, usize)> {
+        self.records.published_span()
+    }
+
+    pub fn heap_capacity_bytes(&self) -> usize {
+        self.records.heap_capacity_bytes()
+    }
+}
+
+impl<T: StoreRecord + Copy> Clone for ClaimedSlice<T> {
+    fn clone(&self) -> Self {
+        Self {
+            records: self.records.clone(),
+            lease: None,
+        }
+    }
+}
+
+impl<T: StoreRecord + Copy + std::fmt::Debug> std::fmt::Debug for ClaimedSlice<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.records.fmt(f)
+    }
 }
 
 /// An empty final-placement StoreVec room and its actual identity lease.

@@ -1123,7 +1123,7 @@ fn control_flow_container_cache_matches_the_parent_walk_after_collisions() {
             let expected = parent.and_then(|id| state.walk_control_flow_container::<false>(id));
             if let Some(parent) = parent {
                 let slot = &state.control_flow_containers
-                    [parent.index() as usize % state.control_flow_containers.len()];
+                    [parent.position() as usize % state.control_flow_containers.len()];
                 replaced |= slot.get().is_some_and(|(old, _)| old != parent);
             }
             assert_eq!(state.get_control_flow_container(node), expected);

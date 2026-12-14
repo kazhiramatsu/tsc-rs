@@ -293,17 +293,18 @@ fn colliding_member_lookups_check_the_table_and_clear_on_generation_wrap() {
         let mut record = ResolvedMembers::default();
         record.members.insert(&state.binder, symbol);
         let first = state.alloc_members(record);
+        let ty = crate::state::TypeId::new(0);
         for _ in 1..RECENT_MEMBERS {
             state.alloc_members(ResolvedMembers::default());
         }
         let other = state.alloc_members(ResolvedMembers::default());
-        assert_eq!(state.lookup_member(first, key), Some(symbol));
-        assert_eq!(state.lookup_member(other, key), None);
-        assert_eq!(state.lookup_member(first, key), Some(symbol));
+        assert_eq!(state.lookup_member(ty, first, key), Some(symbol));
+        assert_eq!(state.lookup_member(ty, other, key), None);
+        assert_eq!(state.lookup_member(ty, first, key), Some(symbol));
 
         let group = first.position() as usize % MEMBER_GROUPS;
         state.member_lookups.generations[group] = u32::MAX;
         *state.members_mut(first) = ResolvedMembers::default();
-        assert_eq!(state.lookup_member(first, key), None);
+        assert_eq!(state.lookup_member(ty, first, key), None);
     });
 }

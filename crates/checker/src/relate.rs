@@ -70,7 +70,7 @@ pub struct RelationCache {
 /// A front for compact pairs, including misses. A failed initial
 /// object-pair probe is often repeated immediately by the full relation.
 /// Each cache belongs to just one relation and one checker.
-const RECENT_PAIRS: usize = 64;
+const RECENT_PAIRS: usize = 512;
 type PairProbe = (u64, Option<RelationComparisonResult>);
 
 #[derive(Debug)]
@@ -133,13 +133,14 @@ impl RelationCache {
         let CanonicalRelationKey::Compact(bits) = *key else {
             return self.get_canonical(key);
         };
-        let index = pair_hash(bits) as usize % RECENT_PAIRS;
+        let hash = pair_hash(bits);
+        let index = hash as usize % RECENT_PAIRS;
         let (saved, answer) = self.recent.slots[index];
         if bits == saved {
             debug_assert_eq!(answer, self.get_canonical(key));
             return answer;
         }
-        let answer = self.get_canonical(key);
+        let answer = self.get_compact(bits, hash);
         self.recent.slots[index] = (bits, answer);
         answer
     }
@@ -150,21 +151,24 @@ impl RelationCache {
         key: &CanonicalRelationKey,
     ) -> Option<RelationComparisonResult> {
         match key {
-            CanonicalRelationKey::Compact(key) => {
-                if let Some(&slot) = self
-                    .pairs
-                    .find(pair_hash(*key), |&slot| slot >> RESULT_BITS == *key)
-                {
-                    return Some(pair_result(slot));
-                }
-                if self.wide_pairs.is_empty() {
-                    return None;
-                }
-                self.wide_pairs.get(&unpack_pair(*key)).copied()
-            }
+            CanonicalRelationKey::Compact(key) => self.get_compact(*key, pair_hash(*key)),
             CanonicalRelationKey::Wide(pair) => self.wide_pairs.get(pair).copied(),
             CanonicalRelationKey::Generic(text) => self.get_generic(text),
         }
+    }
+
+    // A miss in the recent pairs has both the complete integer key and
+    // its hash in hand. Reuse them for the main table. Nonstandard result
+    // bits can put even a compact key in the wide table.
+    #[inline(never)]
+    fn get_compact(&self, key: u64, hash: u64) -> Option<RelationComparisonResult> {
+        if let Some(&slot) = self.pairs.find(hash, |&slot| slot >> RESULT_BITS == key) {
+            return Some(pair_result(slot));
+        }
+        if self.wide_pairs.is_empty() {
+            return None;
+        }
+        self.wide_pairs.get(&unpack_pair(key)).copied()
     }
 
     // Keep string hashing/equality and its frame off the integer-pair hit.
@@ -190,7 +194,7 @@ impl RelationCache {
         self.insert_canonical(key, value)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn insert_canonical(
         &mut self,
         key: CanonicalRelationKey,

@@ -162,7 +162,7 @@ pub(crate) fn keyword_kind(text: &str) -> Option<SyntaxKind> {
 /// Match the first `len` bytes of `source`. The scanner can supply the
 /// remaining source, so even short identifiers normally take one load.
 /// The shift discards any bytes following the identifier.
-#[inline]
+#[inline(always)]
 pub(crate) fn keyword_prefix(source: &[u8], len: usize) -> Option<SyntaxKind> {
     debug_assert!(len <= source.len());
     if !(2..=11).contains(&len) {

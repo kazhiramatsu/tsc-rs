@@ -215,6 +215,9 @@ const EMPTY_PAYLOAD: u32 = 1;
 /// JSDoc attachment then takes the first unused word (if any); otherwise the
 /// tail holds them. Tails belong to the tree's arena: only `NodeArena`
 /// writes a payload (`alloc_node`, `set_data`, `set_js_doc`).
+// A published node's address is computed from its identity. Keep the
+// most frequently read field at offset zero.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Node {
     pub kind: SyntaxKind,
@@ -226,10 +229,10 @@ pub struct Node {
     /// template literal kinds templateFlags in the remaining bits (their
     /// TokenFlags masks lie within bits 3-14); bit 15 is `HAS_TAIL`.
     literal_flags: u16,
+    pub parent: Option<NodeId>,
     pub flags: i32,
     pub pos: u32,
     pub end: u32,
-    pub parent: Option<NodeId>,
     /// The payload's words (see [`Node::data`]).
     words: [u32; 3],
 }

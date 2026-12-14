@@ -698,13 +698,14 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getTypeOfMappedSymbol @6.0.3
     /// tsc-hash: 85d45ee7090072ed14a4923ad21f7d37bf580d8ea2078dc0a06c428c85364c5c
     /// tsc-span: _tsc.js:58577-58600
-    pub(crate) fn get_type_of_mapped_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+    /// Called by the symbol type worker after the resolved-type lookup.
+    pub(crate) fn resolve_mapped_symbol_type(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            return Ok(cached);
-        }
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
         let mapped_type = self
             .links
             .symbol_cold()

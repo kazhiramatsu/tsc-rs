@@ -11,7 +11,7 @@
 //! createFlowCondition/Mutation/Call/SwitchClause) does so explicitly.
 
 use tsc_syntax::NodeId;
-use tsc_types::FlowFlags;
+use tsc_types::{FlowFlags, SymbolId};
 
 tsc_types::id_type!(FlowId);
 
@@ -57,7 +57,7 @@ pub enum FlowData<'a> {
 ///
 /// | kind | `a` | `c` |
 /// |---|---|---|
-/// | plain | the payload node (0 = none) | 1 for a marked declaration assignment, otherwise 0 |
+/// | plain | the payload node (0 = none) | 0 ordinarily, 1 for a marked declaration or its symbol index plus 2 after publication |
 /// | SwitchClause | the switch statement | the list holding `clause_start, clause_end` |
 /// | BranchLabel / LoopLabel | the antecedent list | its length (while binding: the list's last cell) |
 /// | ReduceLabel | the target flow | the antecedent list |
@@ -107,6 +107,18 @@ impl FlowNode {
     #[inline]
     pub fn is_declaration_assignment(&self) -> bool {
         self.flags.intersects(FlowFlags::ASSIGNMENT) && self.c != 0
+    }
+
+    /// A declaration's immutable binder symbol, when known at publication.
+    /// Zero is an ordinary assignment. One marks a declaration without
+    /// a stable symbol (the caller still reads the node's current slot).
+    #[inline]
+    pub fn declaration_symbol(&self) -> Option<SymbolId> {
+        if self.flags.intersects(FlowFlags::ASSIGNMENT) && self.c >= 2 {
+            Some(SymbolId::new(self.c - 2))
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -373,6 +385,16 @@ impl FlowArena {
         }
     }
 
+    /// Whether the frozen record has more than one predecessor, without
+    /// materializing the slice. Only labels use `c` for a length.
+    #[inline(always)]
+    pub fn has_multiple_antecedents(&self, node: &FlowNode) -> bool {
+        debug_assert!(self.frozen || !node.is_label());
+        let multiple = node.is_label() & (node.c > 1);
+        debug_assert_eq!(multiple, self.antecedents_from(node).len() > 1);
+        multiple
+    }
+
     /// A label's antecedents, as a list.
     pub fn label_items(&self, label: FlowId) -> Vec<FlowId> {
         debug_assert!(self.flow(label).is_label(), "label_items reads a label");
@@ -485,6 +507,21 @@ impl FlowArena {
         debug_assert!(self.frozen);
         self.nodes = self.nodes.as_slice().to_vec();
         self.pool = self.pool.to_vec().into_boxed_slice();
+    }
+
+    /// Run only on the final owned bind. A local graph frozen before
+    /// relocation still carries the tag alone, so its symbols cannot go stale.
+    pub(crate) fn resolve_declaration_symbols(&mut self, symbols: &crate::declare::NodeSymbolMap) {
+        debug_assert!(self.frozen);
+        for node in &mut self.nodes {
+            if node.c == 1 && node.flags.intersects(FlowFlags::ASSIGNMENT) {
+                let declaration = node.payload_node().expect("declaration assignment");
+                if let Some(symbol) = symbols.get(&declaration) {
+                    // Binder symbols use only the low half of the ID space.
+                    node.c = symbol.index() + 2;
+                }
+            }
+        }
     }
 
     /// A frozen copy, for a bind result taken while the worker lives on.

@@ -619,3 +619,30 @@ fn augmentation_conflicts_merge_their_related_rows_like_tsgo() {
         ]
     );
 }
+
+#[test]
+fn merged_symbol_filter_collisions_still_require_the_exact_symbol() {
+    use tsc_binder::SymbolId;
+    // Only the merge map is under test. No symbol record is read.
+    with_program_state(&[("empty.ts", "")], &CompilerOptions::default(), |state| {
+        let source = SymbolId::new(0x4020_105c);
+        let other = SymbolId::new(source.index() + (super::MERGE_WORDS as u32) * 64);
+        let transient = SymbolId::new(source.index() | tsc_types::TRANSIENT_SYMBOL_BIT);
+        assert_eq!(
+            super::merged_symbol_bit(source),
+            super::merged_symbol_bit(other)
+        );
+        assert_eq!(
+            super::merged_symbol_bit(source),
+            super::merged_symbol_bit(transient)
+        );
+        state.record_merged_symbol(state.unknown_symbol, source);
+        assert_eq!(state.get_merged_symbol(source), state.unknown_symbol);
+        assert_eq!(state.get_merged_symbol(other), other);
+        assert_eq!(state.get_merged_symbol(transient), transient);
+        state.record_merged_symbol(other, transient);
+        assert_eq!(state.get_merged_symbol(source), state.unknown_symbol);
+        assert_eq!(state.get_merged_symbol(transient), other);
+        assert_eq!(state.get_merged_symbol(other), other);
+    });
+}

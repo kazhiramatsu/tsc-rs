@@ -46,7 +46,22 @@ fn last_assignment_positions(text: &str, exhaustive: bool) -> Vec<(u32, Option<i
         if exhaustive {
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
-                if state.mark_assignment_at(node).unwrap() {
+                // Classify each step independently of the optimized table.
+                let descend = match state.kind_of(node) {
+                    SyntaxKind::Identifier => {
+                        state.mark_identifier_assignment(node).unwrap();
+                        false
+                    }
+                    SyntaxKind::ExportSpecifier => {
+                        state.mark_export_specifier_assignment(node).unwrap();
+                        false
+                    }
+                    SyntaxKind::InterfaceDeclaration
+                    | SyntaxKind::TypeAliasDeclaration
+                    | SyntaxKind::EnumDeclaration => false,
+                    kind => !state.is_type_node_kind(kind),
+                };
+                if descend {
                     let first = stack.len();
                     tsc_syntax::for_each_child(&Published, Published.node(node), |child| {
                         stack.push(child);
@@ -166,12 +181,12 @@ fn the_assignment_walk_visits_identifiers_below_target_holders_and_every_node_it
         };
         kinds += 1;
         assert_eq!(
-            super::holds_assignment_targets(kind),
+            super::ASSIGNMENT_STEPS[kind as usize] == super::AssignmentStep::Holder,
             holders.contains(&kind),
             "{kind:?}"
         );
         for below in [false, true] {
-            let visits = super::assignment_walk_visits(kind, below);
+            let visits = super::assignment_walk_visits(kind, || below);
             let expected = if value <= SyntaxKind::LastToken.value() {
                 kind == SyntaxKind::Identifier && below
             } else {
@@ -189,11 +204,11 @@ fn the_assignment_walk_visits_identifiers_below_target_holders_and_every_node_it
     // A type keyword is a token and a type node: not visited either way.
     assert!(!super::assignment_walk_visits(
         SyntaxKind::StringKeyword,
-        true
+        || true
     ));
     assert!(super::assignment_walk_visits(
         SyntaxKind::ExportSpecifier,
-        false
+        || false
     ));
 }
 
@@ -1273,7 +1288,18 @@ fn narrowing_uses_the_receiver_or_left_operand_for_presence() {
             }
             assert_eq!(operands.len(), 9);
             for (expr, presence) in operands {
+                use crate::narrow::NarrowingKind;
                 let mut query = super::FlowQuery::for_memo_test(state, expr);
+                let index = expr.position() as usize % state.narrowing_kinds.len();
+                let ordinary = NarrowingKind::ByKind(state.kind_of(expr));
+                let (kind, other) = if presence {
+                    (NarrowingKind::Presence, ordinary)
+                } else {
+                    (ordinary, NarrowingKind::Presence)
+                };
+                // A colliding entry must be ignored. Reuse the fresh
+                // classification on the other branch.
+                state.narrowing_kinds[index] = Some((tree.root, other));
                 for positive in [true, false] {
                     let facts = match (presence, positive) {
                         (true, true) => TypeFacts::NE_UNDEFINED_OR_NULL,
@@ -1296,6 +1322,7 @@ fn narrowing_uses_the_receiver_or_left_operand_for_presence() {
                         state.narrow_type(&mut query, ty, expr, positive).unwrap(),
                         expected
                     );
+                    assert_eq!(state.narrowing_kinds[index], Some((expr, kind)));
                     assert_eq!(counts(state), before);
                 }
             }

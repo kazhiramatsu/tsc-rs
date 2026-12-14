@@ -2641,7 +2641,7 @@ fn settled_own_member_reads_preserve_deferral_replacement_and_module_gates() {
                 .create_symbol(tsc_types::SymbolFlags::PROPERTY, new_name);
             let new_key = crate::member_table::HashedName::new(new_name);
             for _ in 0..2 {
-                assert_eq!(state.lookup_member(members, new_key), None);
+                assert_eq!(state.lookup_member(ty, members, new_key), None);
                 assert_eq!(
                     state.get_property_of_type_full(ty, name).unwrap(),
                     Some(full)
@@ -2651,7 +2651,7 @@ fn settled_own_member_reads_preserve_deferral_replacement_and_module_gates() {
             table.insert(&state.binder, replacement);
             table.insert(&state.binder, new_symbol);
             state.members_mut(members).members = table;
-            assert_eq!(state.lookup_member(members, new_key), Some(new_symbol));
+            assert_eq!(state.lookup_member(ty, members, new_key), Some(new_symbol));
             assert_eq!(
                 state.get_resolved_property(source, ty, name).unwrap(),
                 Some(replacement)

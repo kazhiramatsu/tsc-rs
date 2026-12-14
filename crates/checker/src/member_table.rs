@@ -550,7 +550,7 @@ impl<S: std::ops::Deref<Target = [SymbolId]>> MemberTable<S> {
         self.get_hashed(binder, HashedName::new(name.name()))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn get_hashed(
         &self,
         binder: &ProgramBinder<'_>,

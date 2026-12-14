@@ -12,6 +12,7 @@ fn pure() -> FrameTaint {
         transient: UNTAINTED,
         reference: UNTAINTED,
         flags: 0,
+        epoch_bound: false,
     }
 }
 
@@ -762,17 +763,23 @@ fn expression_cache_absence_misses_and_hits_all_record_a_dependency() {
             state.flow_type_cache = None;
             let frame = state.flow_frame_begin();
             let ty = state.get_type_of_expression(node).unwrap();
-            assert_ne!(state.flow_frame_end(frame).0.flags & FLAG_TYPE_CACHE, 0);
+            let (taint, _) = state.flow_frame_end(frame);
+            assert_ne!(taint.flags & FLAG_TYPE_CACHE, 0);
+            assert!(taint.epoch_bound);
 
             state.flow_type_cache = Some(FxHashMap::default());
             let frame = state.flow_frame_begin();
             assert_eq!(state.get_type_of_expression(node).unwrap(), ty);
-            assert_ne!(state.flow_frame_end(frame).0.flags & FLAG_TYPE_CACHE, 0);
+            let (taint, _) = state.flow_frame_end(frame);
+            assert_ne!(taint.flags & FLAG_TYPE_CACHE, 0);
+            assert!(taint.epoch_bound);
 
             state.flow_type_cache = Some(FxHashMap::from_iter([(node, ty)]));
             let frame = state.flow_frame_begin();
             assert_eq!(state.get_type_of_expression(node).unwrap(), ty);
-            assert_ne!(state.flow_frame_end(frame).0.flags & FLAG_TYPE_CACHE, 0);
+            let (taint, _) = state.flow_frame_end(frame);
+            assert_ne!(taint.flags & FLAG_TYPE_CACHE, 0);
+            assert!(taint.epoch_bound);
         },
     );
 }
@@ -804,7 +811,11 @@ fn only_cache_independent_answers_survive_a_scoped_cache_reset() {
                 flow,
                 flow,
                 &Ok(FlowType::Type(state.tables.intrinsics.string)),
-                FrameTaint { flags, ..pure() },
+                FrameTaint {
+                    flags,
+                    epoch_bound: flags & FLAG_TYPE_CACHE != 0,
+                    ..pure()
+                },
                 2,
                 5,
                 None,
@@ -815,12 +826,87 @@ fn only_cache_independent_answers_survive_a_scoped_cache_reset() {
         let dependent = state.flow_memo.lookup(FlowId::new(20), &key).unwrap();
         assert!(state.flow_memo_consult_ok(&q, independent));
         assert!(state.flow_memo_consult_ok(&q, dependent));
+
+        // A second answer composed entirely of independent children can
+        // cross epochs, but must account for the extra flow level.
+        let flow = FlowId::new(30);
+        let outer = state.flow_frame_begin();
+        let inner = state.flow_frame_begin();
+        state.flow_memo.replay(independent);
+        state.flow_frame_end(inner);
+        let (taint, height) = state.flow_frame_end(outer);
+        assert_eq!(height, independent.height + 1);
+        assert_ne!(taint.flags & FLAG_TYPE_CACHE, 0);
+        state.flow_memo_finish(
+            &q,
+            FrameMemo {
+                reused_entry: false,
+                key: key.clone(),
+                checkpoints: 0,
+                shadow: 0,
+                shared_start: 0,
+            },
+            flow,
+            flow,
+            &Ok(FlowType::Type(independent.ty)),
+            taint,
+            height,
+            2,
+            None,
+            false,
+        );
+        let composed = state.flow_memo.lookup(flow, &key).unwrap();
+        assert_eq!(composed.epoch, 0);
+        assert_eq!(composed.height, height);
         let saved = state.take_flow_type_cache();
+        q.flow_depth = FLOW_DEPTH_LIMIT - u32::from(composed.height);
+        assert!(state.flow_memo_consult_ok(&q, composed));
+        q.flow_depth += 1;
+        assert!(!state.flow_memo_consult_ok(&q, composed));
+        q.flow_depth = 1;
         assert!(state.flow_memo_consult_ok(&q, independent));
         assert!(!state.flow_memo_consult_ok(&q, dependent));
         state.restore_flow_type_cache(saved);
         assert!(state.flow_memo_consult_ok(&q, dependent));
     });
+}
+
+#[test]
+fn nested_replays_compose_without_losing_dependencies() {
+    let mut memo = FlowMemo::new();
+    let hit = MemoHit {
+        ty: TypeId::new(1),
+        height: 2,
+        epoch: 0,
+        flags: FLAG_TYPE_CACHE | FLAG_COUNT_RESET,
+    };
+    for bound in [false, true] {
+        for earlier in [false, true] {
+            let outer = memo.begin(counters());
+            if earlier {
+                memo.add_flags(FLAG_TYPE_CACHE);
+            }
+            let inner = memo.begin(counters());
+            memo.replay(hit);
+            memo.replay(MemoHit {
+                epoch: if bound { 9 } else { 0 },
+                ..hit
+            });
+            memo.replay(hit);
+            let (taint, height, flags) = memo.end_transparent(inner);
+            assert_eq!(height, hit.height);
+            assert_eq!(taint.epoch_bound, bound);
+            assert_eq!(flags, hit.flags);
+            assert_eq!(taint.flags, flags);
+            let (taint, _) = memo.end(outer, counters());
+            assert_eq!(taint.epoch_bound, bound || earlier);
+            assert_eq!(taint.flags, hit.flags);
+            // A shared-flow consumer sees the full conservative dependency.
+            let reader = memo.begin(counters());
+            memo.add_flags(taint.flags);
+            assert!(memo.end(reader, counters()).0.epoch_bound);
+        }
+    }
 }
 
 #[test]
@@ -855,6 +941,7 @@ fn a_replayed_entry_keeps_its_epoch_and_still_taints_its_caller() {
             let (taint, _) = state.flow_frame_end(frame);
             if !cfg!(feature = "flow-memo-shadow") {
                 assert_ne!(taint.flags & FLAG_TYPE_CACHE, 0);
+                assert!(!taint.epoch_bound);
             }
             state.shared_flow.restore(checkpoint);
             state.restore_flow_type_cache(saved);
@@ -1875,7 +1962,7 @@ fn shared_scan_mask_preserves_first_entry_and_restores_the_query_suffix() {
     let candidate = entries.checkpoint();
     entries.record(entry(10, 5), &mut 0);
     entries.restore(candidate);
-    assert_eq!(entries.query_mask, 1 << 5);
+    assert_eq!(entries.query_mask, 1 << (FlowId::new(5).position() % 64));
     entries.restart_query(inner);
     assert_eq!(entries.query_mask, 0);
     assert!(entries.find_in_query(inner.len, FlowId::new(5)).is_none());
@@ -1886,4 +1973,8 @@ fn shared_scan_mask_preserves_first_entry_and_restores_the_query_suffix() {
     ));
     entries.restore(outer);
     assert_eq!(entries.checkpoint(), SharedFlowCheckpoint::default());
+    entries.record(entry(63, 6), &mut 0);
+    assert_eq!(entries.query_mask, 1);
+    assert_eq!(entries.find_in_query(0, FlowId::new(63)).unwrap().height, 6);
+    assert!(entries.find_in_query(0, FlowId::new(127)).is_none());
 }

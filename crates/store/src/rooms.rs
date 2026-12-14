@@ -13,6 +13,37 @@ struct Allocator {
     free: Vec<(u32, u32)>,
 }
 
+impl Allocator {
+    /// Free intervals are ordered and disjoint. Taking a prefix in
+    /// `Room::new` preserves that invariant. Only the predecessor and
+    /// successor can adjoin a returned room, even when thousands of
+    /// source files are released out of allocation order.
+    fn give_back(&mut self, start: u32, len: u32) -> (u32, u32) {
+        let end = start + len;
+        let i = self.free.partition_point(|&(pos, _)| pos < start);
+        let left = i > 0 && {
+            let (pos, count) = self.free[i - 1];
+            debug_assert!(pos + count <= start);
+            pos + count == start
+        };
+        let right = self.free.get(i).is_some_and(|&(pos, _)| {
+            debug_assert!(end <= pos);
+            end == pos
+        });
+        if left {
+            let extra = if right { self.free.remove(i).1 } else { 0 };
+            self.free[i - 1].1 += len + extra;
+            self.free[i - 1]
+        } else if right {
+            self.free[i] = (start, len + self.free[i].1);
+            self.free[i]
+        } else {
+            self.free.insert(i, (start, len));
+            (start, len)
+        }
+    }
+}
+
 static ALLOCATORS: Mutex<Vec<Allocator>> = Mutex::new(Vec::new());
 
 /// A unique range. Only its initialized prefix may have physical backing.
@@ -105,27 +136,13 @@ impl<T: StoreRecord> Drop for Room<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let allocator = &mut allocators[T::REGION];
-        allocator.free.push((self.start, self.capacity));
-        allocator.free.sort_unstable();
-        let mut index = 0;
-        while index + 1 < allocator.free.len() {
-            let (start, len) = allocator.free[index];
-            let (next, count) = allocator.free[index + 1];
-            if start + len == next {
-                allocator.free[index].1 += count;
-                allocator.free.remove(index + 1);
-            } else {
-                index += 1;
-            }
-        }
+        let (start, len) = allocator.give_back(self.start, self.capacity);
         // Adjacent small returns can together cross the return threshold.
         // Reset only whole pages strictly inside free intervals. Windows'
         // existing reset zeros committed pages; untouched slack is uncommitted.
+        #[cfg(not(unix))]
+        let _ = (start, len);
         #[cfg(unix)]
-        if let Some(&(start, len)) = allocator
-            .free
-            .iter()
-            .find(|&&(start, len)| self.start >= start && self.start < start + len)
         {
             let first_byte = address::<T>(start);
             let bytes = len as usize * std::mem::size_of::<T>();
@@ -172,6 +189,43 @@ mod tests {
     struct TestWord(u32);
     impl StoreRecord for TestWord {
         const REGION: usize = crate::claimed::RECORD_REGION_END + 1; // test only
+    }
+
+    #[test]
+    fn returning_rooms_in_any_order_recovers_exactly_the_adjacent_runs() {
+        // Include an exclusive end at the region limit, one permanent
+        // live gap, unequal sizes and joins on both sides.
+        let rooms = [(0, 1), (1, 3), (4, 2), (8, 8), (16, 7), (23, 1)];
+        let base = u32::MAX - 24;
+        for order in 0..720 {
+            let mut allocator = Allocator::default();
+            let mut remaining = rooms.to_vec();
+            let mut order = order;
+            let mut returned = [false; 24];
+            while !remaining.is_empty() {
+                let index = order % remaining.len();
+                order /= remaining.len();
+                let (offset, count) = remaining.remove(index);
+                let merged = allocator.give_back(base + offset, count);
+                returned[offset as usize..(offset + count) as usize].fill(true);
+                let mut expected = Vec::new();
+                let mut i = 0;
+                while i < returned.len() {
+                    if !returned[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let first = i;
+                    while i < returned.len() && returned[i] {
+                        i += 1;
+                    }
+                    expected.push((base + first as u32, (i - first) as u32));
+                }
+                assert_eq!(allocator.free, expected);
+                assert!(expected.contains(&merged));
+                assert!(merged.0 <= base + offset && merged.0 + merged.1 >= base + offset + count);
+            }
+        }
     }
 
     #[test]

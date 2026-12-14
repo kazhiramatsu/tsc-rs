@@ -25,7 +25,7 @@ fn table(
 ) -> Result<SymbolTable> {
     let count = input.count(8)?;
     let mut table = SymbolTable::new();
-    table.reserve(count);
+    table.reserve_declarations(count);
     for _ in 0..count {
         if table
             .insert(name(input.word()?)?, symbol(input.word()?)?)
@@ -387,7 +387,7 @@ pub fn restore_reserved(
     let data = BindData {
         common_js_module_indicator,
         symbols,
-        node_symbol,
+        node_symbol: node_symbol.pack(),
         node_local_symbol,
         locals,
         bind_diagnostics: Vec::new(),

@@ -147,12 +147,20 @@ fn malformed_annotation_inputs_resolve_to_error_type_without_unwinding() {
         tsc_types::EscapedName::from_escaped_value(("Recovered".to_owned()).into()),
     );
     let recovered_symbol_type = state
-        .get_type_of_variable_or_parameter_or_property(declarationless)
+        .get_type_of_symbol(declarationless)
         .expect("declarationless variable/property symbol recovers");
     assert!(state.tables.is_error_type(recovered_symbol_type));
     assert_eq!(
         state
-            .get_type_of_variable_or_parameter_or_property(declarationless)
+            .links
+            .symbol(declarationless)
+            .type_of_symbol
+            .resolved(),
+        Some(recovered_symbol_type)
+    );
+    assert_eq!(
+        state
+            .get_type_of_symbol(declarationless)
             .expect("recovery result is cached"),
         recovered_symbol_type
     );

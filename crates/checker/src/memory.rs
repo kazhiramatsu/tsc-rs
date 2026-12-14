@@ -74,6 +74,13 @@ pub(crate) fn checker_owners(
         &state.reverse_homomorphic_mapped_cache,
     );
     usage.hash_map("memo: merged symbols", &state.merged_symbols);
+    let merge_bytes = std::mem::size_of_val(state.merged_symbol_bits.as_ref());
+    usage.add(
+        "memo: merged symbol filter",
+        state.merged_symbol_bits.len(),
+        merge_bytes,
+        merge_bytes,
+    );
     usage.hash_map("memo: merged symbol sources", &state.merged_symbol_sources);
     for sources in state.merged_symbol_sources.values() {
         usage.vec("memo: merged symbol sources", sources);

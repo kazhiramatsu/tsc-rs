@@ -1464,7 +1464,7 @@ fn combined_flags_use_the_exact_declaration_on_a_slot_collision() {
                 unreachable!()
             };
             let slot = &state.combined_node_flags_cache
-                [old.index() as usize % state.combined_node_flags_cache.len()];
+                [old.position() as usize % state.combined_node_flags_cache.len()];
             let flags = state.get_combined_node_flags_cached(current);
             assert!(!flags.intersects(NodeFlags::DEPRECATED));
             slot.set(Some((current, flags)));

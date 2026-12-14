@@ -5204,6 +5204,7 @@ impl<'a> CheckerState<'a> {
         Ok(false)
     }
 
+    #[inline(always)]
     fn get_recursion_target(&mut self, ty: TypeId) -> CheckResult<RecursionTarget> {
         let target = self.get_recursion_identity_target(ty)?;
         Ok(

@@ -111,7 +111,7 @@ impl<'s, 'a> OrderCtx<'s, 'a> {
     /// The position part of a symbol's `compareSymbols` key: declared
     /// symbols first, by the Program file index and position of their first
     /// declaration (`compareNodes`); undeclared symbols after them.
-    #[inline]
+    #[inline(always)]
     fn symbol_key(
         &self,
         symbol: SymbolId,

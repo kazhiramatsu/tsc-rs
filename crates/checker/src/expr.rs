@@ -1853,6 +1853,7 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getControlFlowContainer @6.0.3
     /// tsc-hash: ff8e1e22dc314ecb69cd469fc7bb0ca3a9b1e4e57ccedbda833cf29744337954
     /// tsc-span: _tsc.js:71477-71479
+    #[inline(always)]
     pub(crate) fn get_control_flow_container(&self, node: NodeId) -> Option<NodeId> {
         self.cached_control_flow_container::<true>(self.parent_of(node)?)
     }
@@ -1867,7 +1868,7 @@ impl<'a> CheckerState<'a> {
         start: NodeId,
     ) -> Option<NodeId> {
         let slot = &self.control_flow_containers
-            [start.index() as usize % self.control_flow_containers.len()];
+            [start.position() as usize % self.control_flow_containers.len()];
         if let Some((tag, container)) = slot.get() {
             if tag == start {
                 debug_assert_eq!(container, self.walk_control_flow_container::<false>(start));

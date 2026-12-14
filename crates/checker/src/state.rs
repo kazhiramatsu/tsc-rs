@@ -105,13 +105,14 @@ const RECENT_MEMBERS: usize = 1024;
 /// after an early read, so every mutable borrow invalidates its group.
 struct MemberLookups {
     generations: [u32; MEMBER_GROUPS],
-    slots: [Option<MemberLookup>; RECENT_MEMBERS],
+    slots: [MemberLookup; RECENT_MEMBERS],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct MemberLookup {
-    // The table position (nonzero) and name index, compared together.
-    key: std::num::NonZeroU64,
+    // Upper half: nonzero table position. Lower half: name index.
+    // An empty entry's zero key therefore cannot match any lookup.
+    key: u64,
     generation: u32,
     symbol: Option<SymbolId>,
 }
@@ -121,7 +122,7 @@ impl MemberLookups {
         let generation = &mut self.generations[table.position() as usize % MEMBER_GROUPS];
         *generation = generation.wrapping_add(1);
         if *generation == 0 {
-            self.slots.fill(None);
+            self.slots.fill(MemberLookup::default());
         }
     }
 }
@@ -1414,6 +1415,10 @@ pub(crate) const SYMBOL_FRONT_SIZE: usize = 4096;
 type SymbolFront = Box<[std::cell::Cell<u32>; SYMBOL_FRONT_SIZE]>;
 type ModifierFront = Box<[std::cell::Cell<(u32, i32)>; 2 * SYMBOL_FRONT_SIZE]>;
 
+// Keep the binder at the base and the types and links within a short
+// displacement. The default layout places the entire links table ahead
+// of the type store and its frequently read option flags.
+#[repr(C)]
 pub struct CheckerState<'a> {
     pub binder: ProgramBinder<'a>,
     pub options: &'a CompilerOptions,
@@ -2028,6 +2033,9 @@ pub struct CheckerState<'a> {
     /// Direct slots in front of the node bit and the positive map. Each
     /// published answer lasts for the check, including across speculation.
     pub(crate) recent_effects: Box<crate::narrow::RecentEffects>,
+    /// Dispatch for recently visited conditions. Depends only on the
+    /// published syntax, including the operand's parent and operator.
+    pub(crate) narrowing_kinds: Box<crate::narrow::NarrowingKinds>,
     /// Recent declarations without a question mark or initializer.
     /// Eviction repeats two field reads. No symbol or type is retained.
     pub(crate) required_parameters: Box<[Option<NodeId>; 256]>,
@@ -2287,10 +2295,8 @@ pub struct CheckerState<'a> {
     /// merge-target, per checker. A side map — NOT a symbol field —
     /// so shared (cached) lib binders stay immutable across programs.
     pub(crate) merged_symbols: rustc_hash::FxHashMap<SymbolId, SymbolId>,
-    /// One bit per symbol (by its dense index): whether `merged_symbols`
-    /// has it. tsgo tests `symbol.MergeId != 0` before its map; here the
-    /// map is asked only for the few symbols that were merged.
-    pub(crate) merged_symbol_bits: Vec<u64>,
+    /// A clear bit rules out a merge. A set bit requires a full lookup.
+    pub(crate) merged_symbol_bits: Box<[u64; crate::merge::MERGE_WORDS]>,
     /// The relation checker's work lists, kept between calls instead of
     /// allocated per `checkTypeRelatedTo` (tsrs recycles them likewise).
     #[allow(clippy::vec_box)] // Active walks and frame loans transfer individual boxes.
@@ -2311,7 +2317,7 @@ impl<'a> CheckerState<'a> {
     /// Publish no borrowed view to the detached cleanup worker. The driver has
     /// already copied the order reasons, marks, diagnostics and work counters.
     pub(crate) fn defer_finished_storage(&mut self) {
-        self.member_lookups.slots.fill(None);
+        self.member_lookups.slots.fill(MemberLookup::default());
         self.recent_effects.fill(None);
         let storage = (
             self.tables.take_finished_storage(),
@@ -2416,7 +2422,6 @@ impl<'a> CheckerState<'a> {
             std::mem::take(&mut self.resolution_property_names),
             std::mem::take(&mut self.resolution_serials),
             std::mem::take(&mut self.merged_symbols),
-            std::mem::take(&mut self.merged_symbol_bits),
             std::mem::take(&mut self.merged_symbol_sources),
             std::mem::take(&mut self.array_variances),
             std::mem::take(&mut self.augment_filter),
@@ -3004,7 +3009,7 @@ impl<'a> CheckerState<'a> {
             members: Vec::new(),
             member_lookups: Box::new(MemberLookups {
                 generations: [0; MEMBER_GROUPS],
-                slots: [None; RECENT_MEMBERS],
+                slots: [MemberLookup::default(); RECENT_MEMBERS],
             }),
             members_resolving: 0,
             intersection_recursion_ids: Default::default(),
@@ -3161,6 +3166,7 @@ impl<'a> CheckerState<'a> {
             exhaustive_switch_cache: rustc_hash::FxHashMap::default(),
             effects_signature_cache: rustc_hash::FxHashMap::default(),
             recent_effects: Box::new([None; crate::narrow::EFFECT_SLOTS]),
+            narrowing_kinds: Box::new([None; crate::narrow::NARROWING_SLOTS]),
             required_parameters: Box::new([None; 256]),
             diagnostics: DiagnosticSink::default(),
             visible_global_diagnostics: Vec::new(),
@@ -3225,7 +3231,7 @@ impl<'a> CheckerState<'a> {
             resolution_serials: Vec::new(),
             resolution_start: 0,
             merged_symbols: rustc_hash::FxHashMap::default(),
-            merged_symbol_bits: Vec::new(),
+            merged_symbol_bits: Box::new([0; crate::merge::MERGE_WORDS]),
             relation_work_pool: Default::default(),
             conditional_branches: vec![
                 crate::conditional::ConditionalBranchSlot::default();
@@ -3493,30 +3499,30 @@ impl<'a> CheckerState<'a> {
     #[inline]
     pub(crate) fn lookup_member(
         &mut self,
+        ty: TypeId,
         table: MembersId,
         key: crate::member_table::HashedName,
     ) -> Option<SymbolId> {
-        let tag = std::num::NonZeroU64::new(
-            (u64::from(table.position()) << 32) | u64::from(key.name.index()),
-        )
-        .expect("nonzero member table position");
-        let slot = (key.hash() as usize ^ table.position() as usize) % RECENT_MEMBERS;
+        let tag = (u64::from(table.position()) << 32) | u64::from(key.name.index());
+        // The receiver is ready before fetching its resolved table. Use
+        // it only to choose a slot. The table, name and generation must
+        // still match, even when the receiver is unchanged.
+        let slot = (key.hash() as usize ^ ty.position() as usize) % RECENT_MEMBERS;
         let generation = self.member_lookups.generations[table.position() as usize % MEMBER_GROUPS];
-        if let Some(entry) = self.member_lookups.slots[slot] {
-            if entry.key == tag && entry.generation == generation {
-                debug_assert_eq!(
-                    entry.symbol,
-                    self.members_of(table).members.get_hashed(&self.binder, key)
-                );
-                return entry.symbol;
-            }
+        let entry = self.member_lookups.slots[slot];
+        if entry.key == tag && entry.generation == generation {
+            debug_assert_eq!(
+                entry.symbol,
+                self.members_of(table).members.get_hashed(&self.binder, key)
+            );
+            return entry.symbol;
         }
         let symbol = self.members_of(table).members.get_hashed(&self.binder, key);
-        self.member_lookups.slots[slot] = Some(MemberLookup {
+        self.member_lookups.slots[slot] = MemberLookup {
             key: tag,
             generation,
             symbol,
-        });
+        };
         symbol
     }
 
@@ -4258,7 +4264,7 @@ impl Default for ActiveMapperCache {
 impl ActiveMapperCache {
     #[inline]
     fn front_bit(ty: TypeId) -> u32 {
-        1u32.wrapping_shl(ty.index())
+        1u32.wrapping_shl(ty.position())
     }
 
     #[inline]
@@ -4304,16 +4310,24 @@ impl ActiveMapperCache {
                 self.front_values[position] = value;
                 return;
             }
-            if usize::from(self.front_len) < ACTIVE_MAPPER_FRONT {
-                let at = usize::from(self.front_len);
-                self.front_presence |= Self::front_bit(key.ty);
-                self.front_keys[at] = key.ty;
-                self.front_values[at] = value;
-                self.front_len += 1;
-                return;
-            }
         }
-        self.insert_hashed(key, value);
+        self.insert_after_miss(key, value);
+    }
+
+    /// Append without another scan. The key is known to be absent
+    /// from the inline entries. Hash tables still replace on a hit.
+    #[inline]
+    pub(crate) fn insert_after_miss(&mut self, key: MapperCacheKey, value: TypeId) {
+        debug_assert!(!key.is_plain() || self.front_position(key.ty).is_none());
+        if key.is_plain() && usize::from(self.front_len) < ACTIVE_MAPPER_FRONT {
+            let at = usize::from(self.front_len);
+            self.front_presence |= Self::front_bit(key.ty);
+            self.front_keys[at] = key.ty;
+            self.front_values[at] = value;
+            self.front_len += 1;
+        } else {
+            self.insert_hashed(key, value);
+        }
     }
 
     #[inline(never)]
@@ -4336,7 +4350,17 @@ impl ActiveMapperCache {
     /// large allocation when the exiting scope used little of its capacity
     /// (a scope that stayed within its inline entries used none of it, and
     /// its clear costs nothing: the map keeps its storage).
+    #[inline]
     pub(crate) fn clear_on_pop(&mut self) {
+        self.front_presence = 0;
+        self.front_len = 0;
+        if !self.plain.is_empty() || !self.aliased.is_empty() {
+            self.clear_overflow_on_pop();
+        }
+    }
+
+    #[inline(never)]
+    fn clear_overflow_on_pop(&mut self) {
         fn clear_map<K, V>(map: &mut rustc_hash::FxHashMap<K, V>) {
             let capacity = map.capacity();
             if capacity >= 1024 && !map.is_empty() && map.len() <= capacity / 8 {
@@ -4345,8 +4369,6 @@ impl ActiveMapperCache {
                 map.clear();
             }
         }
-        self.front_presence = 0;
-        self.front_len = 0;
         clear_map(&mut self.plain);
         clear_map(&mut self.aliased);
     }

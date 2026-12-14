@@ -245,9 +245,34 @@ pub(crate) struct Scanner<'text> {
     comment_directives: Vec<CommentDirective>,
 }
 
+// The two trivia classes are adjacent so the skip test is one range
+// check. Control bytes outside the trivia classes are always invalid.
+const HORIZONTAL: u8 = 0;
+const LINE_BREAK: u8 = 1;
+const INVALID_CONTROL: u8 = 2;
+
 // ASCII dispatch preserves punctuation bytes and folds the common classes.
 // Non-ASCII is decoded only by the Unicode worker. Identifier continuation
 // uses a separate boolean table so its inner loop is one indexed test.
+// Only punctuation whose token never needs lookahead. The comma
+// stands for the whole group in the dispatch table.
+const SINGLE_PUNCTUATION: u8 = b',';
+const SINGLE_TOKEN: [SyntaxKind; 256] = {
+    let mut table = [SyntaxKind::Unknown; 256];
+    table[b'(' as usize] = SyntaxKind::OpenParenToken;
+    table[b')' as usize] = SyntaxKind::CloseParenToken;
+    table[b',' as usize] = SyntaxKind::CommaToken;
+    table[b':' as usize] = SyntaxKind::ColonToken;
+    table[b';' as usize] = SyntaxKind::SemicolonToken;
+    table[b'[' as usize] = SyntaxKind::OpenBracketToken;
+    table[b']' as usize] = SyntaxKind::CloseBracketToken;
+    table[b'{' as usize] = SyntaxKind::OpenBraceToken;
+    table[b'}' as usize] = SyntaxKind::CloseBraceToken;
+    table[b'~' as usize] = SyntaxKind::TildeToken;
+    table[b'@' as usize] = SyntaxKind::AtToken;
+    table
+};
+
 const BYTE_CLASS: [u8; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
@@ -256,9 +281,11 @@ const BYTE_CLASS: [u8; 256] = {
         table[i] = match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => b'a',
             b'0'..=b'9' => b'0',
-            b' ' | b'\t' | 0x0b | 0x0c => b' ',
-            b'\n' | b'\r' => b'\n',
+            b' ' | b'\t' | 0x0b | 0x0c => HORIZONTAL,
+            b'\n' | b'\r' => LINE_BREAK,
+            0x00..=0x1f => INVALID_CONTROL,
             0x80..=0xff => 0x80,
+            _ if !matches!(SINGLE_TOKEN[i], SyntaxKind::Unknown) => SINGLE_PUNCTUATION,
             _ => byte,
         };
         i += 1;
@@ -307,11 +334,11 @@ const IDENTIFIER_PART: [bool; 256] = {
     table
 };
 
-/// Length of the ASCII part of an identifier after its first byte.
-/// Inspect eight bytes together. Non-ASCII and backslashes still stop the
-/// run at the exact byte where Unicode or escape handling must resume.
+/// The initial letters and digits after an identifier's first byte.
+/// Stop on '$' and '_' as well as escapes and non-ASCII. The ordinary
+/// identifier loop handles those continuations and the rest of the name.
 #[inline]
-fn ascii_identifier_run(rest: &[u8]) -> usize {
+fn ascii_alphanumeric_run(rest: &[u8]) -> usize {
     const fn repeat(byte: u8) -> u64 {
         u64::from_ne_bytes([byte; 8])
     }
@@ -320,25 +347,24 @@ fn ascii_identifier_run(rest: &[u8]) -> usize {
     let mut scanned = 0;
     for &word in words {
         let bytes = u64::from_le_bytes(word);
-        // Strip bit 7 so the additions never carry between bytes. For
-        // [lo, hi], adding 128 - lo sets bit 7 at lo, adding 127 - hi
-        // sets it just above hi. Fold A-Z onto a-z before testing.
-        let ascii = bytes & repeat(127);
-        let lower = ascii | repeat(32);
-        let letters = (lower + repeat(128 - b'a')) & !(lower + repeat(127 - b'z'));
-        let digits = (ascii + repeat(128 - b'0')) & !(ascii + repeat(127 - b'9'));
-        // A nonzero XOR sets bit 7 after adding 127. Include the original
-        // high bits so no non-ASCII byte can pass as its low seven bits.
-        let not_dollar = (ascii ^ repeat(b'$')) + repeat(127);
-        let not_underscore = (ascii ^ repeat(b'_')) + repeat(127);
-        let stop = (bytes | (!(letters | digits) & not_dollar & not_underscore)) & repeat(128);
+        // Each ASCII lane adds at most 127 to a 7-bit value, so it
+        // cannot carry. A non-ASCII byte unconditionally sets its stop
+        // bit below, so any carry from it only affects ignored lanes.
+        // Fold A-Z onto a-z. For [lo, hi], adding 128 - lo sets bit
+        // 7 at lo and adding 127 - hi sets it just above hi.
+        let lower = bytes | repeat(32);
+        let letters =
+            lower.wrapping_add(repeat(128 - b'a')) & !lower.wrapping_add(repeat(127 - b'z'));
+        let digits =
+            bytes.wrapping_add(repeat(128 - b'0')) & !bytes.wrapping_add(repeat(127 - b'9'));
+        let stop = (bytes | !(letters | digits)) & repeat(128);
         if stop != 0 {
             return scanned + stop.trailing_zeros() as usize / 8;
         }
         scanned += word.len();
     }
     for &byte in tail {
-        if !IDENTIFIER_PART[byte as usize] {
+        if !byte.is_ascii_alphanumeric() {
             break;
         }
         scanned += 1;
@@ -446,7 +472,7 @@ impl<'text> Scanner<'text> {
             }
             let mut byte = bytes[self.pos];
             let mut class = BYTE_CLASS[byte as usize];
-            if matches!(class, b' ' | b'\n') && self.skip_trivia {
+            if matches!(class, HORIZONTAL | LINE_BREAK) && self.skip_trivia {
                 // The leading byte is already classified. Most runs end
                 // there, with a printable byte or Unicode immediately
                 // following. Only ASCII control bytes or another space
@@ -458,7 +484,7 @@ impl<'text> Scanner<'text> {
                     (0, false)
                 };
                 self.pos += 1 + more;
-                if class == b'\n' || line_break {
+                if class == LINE_BREAK || line_break {
                     self.token_flags.insert(TokenFlags::PRECEDING_LINE_BREAK);
                 }
                 if self.pos == self.end {
@@ -470,12 +496,13 @@ impl<'text> Scanner<'text> {
             self.token_start = self.pos;
             match class {
                 b'a' => return self.scan_identifier(),
-                b' ' => {
+                SINGLE_PUNCTUATION => return self.finish_token(SINGLE_TOKEN[byte as usize], 1),
+                HORIZONTAL => {
                     self.skip_single_line_whitespace();
                     self.token = SyntaxKind::WhitespaceTrivia;
                     return self.token;
                 }
-                b'\n' => {
+                LINE_BREAK => {
                     self.token_flags.insert(TokenFlags::PRECEDING_LINE_BREAK);
                     self.pos += 1;
                     if byte == b'\r' && bytes.get(self.pos) == Some(&b'\n') {
@@ -522,8 +549,6 @@ impl<'text> Scanner<'text> {
                     }
                     return self.finish_token(SyntaxKind::AmpersandToken, 1);
                 }
-                b'(' => return self.finish_token(SyntaxKind::OpenParenToken, 1),
-                b')' => return self.finish_token(SyntaxKind::CloseParenToken, 1),
                 b'*' => {
                     if self.lookahead_byte(1) == Some(b'*') && self.lookahead_byte(2) == Some(b'=')
                     {
@@ -558,7 +583,6 @@ impl<'text> Scanner<'text> {
                     }
                     return self.finish_token(SyntaxKind::PlusToken, 1);
                 }
-                b',' => return self.finish_token(SyntaxKind::CommaToken, 1),
                 b'-' => {
                     if self.lookahead_byte(1) == Some(b'-') {
                         return self.finish_token(SyntaxKind::MinusMinusToken, 2);
@@ -609,8 +633,6 @@ impl<'text> Scanner<'text> {
                     return self.finish_token(SyntaxKind::SlashToken, 1);
                 }
                 b'0' => return self.scan_number_literal(),
-                b':' => return self.finish_token(SyntaxKind::ColonToken, 1),
-                b';' => return self.finish_token(SyntaxKind::SemicolonToken, 1),
                 b'<' => {
                     if self.skip_conflict_marker_trivia() {
                         if let Some(kind) = self.trivia_token(SyntaxKind::ConflictMarkerTrivia) {
@@ -680,15 +702,12 @@ impl<'text> Scanner<'text> {
                     }
                     return self.finish_token(SyntaxKind::QuestionToken, 1);
                 }
-                b'[' => return self.finish_token(SyntaxKind::OpenBracketToken, 1),
-                b']' => return self.finish_token(SyntaxKind::CloseBracketToken, 1),
                 b'^' => {
                     if self.lookahead_byte(1) == Some(b'=') {
                         return self.finish_token(SyntaxKind::CaretEqualsToken, 2);
                     }
                     return self.finish_token(SyntaxKind::CaretToken, 1);
                 }
-                b'{' => return self.finish_token(SyntaxKind::OpenBraceToken, 1),
                 b'|' => {
                     if self.skip_conflict_marker_trivia() {
                         if let Some(kind) = self.trivia_token(SyntaxKind::ConflictMarkerTrivia) {
@@ -708,9 +727,6 @@ impl<'text> Scanner<'text> {
                     }
                     return self.finish_token(SyntaxKind::BarToken, 1);
                 }
-                b'}' => return self.finish_token(SyntaxKind::CloseBraceToken, 1),
-                b'~' => return self.finish_token(SyntaxKind::TildeToken, 1),
-                b'@' => return self.finish_token(SyntaxKind::AtToken, 1),
                 b'\\' => {
                     if let Some(kind) = self.scan_identifier_escape_start() {
                         return kind;
@@ -739,7 +755,7 @@ impl<'text> Scanner<'text> {
     fn skip_single_line_whitespace(&mut self) {
         loop {
             let bytes = self.text.as_bytes();
-            while self.pos < self.end && BYTE_CLASS[bytes[self.pos] as usize] == b' ' {
+            while self.pos < self.end && BYTE_CLASS[bytes[self.pos] as usize] == HORIZONTAL {
                 self.pos += 1;
             }
             if self.pos < self.end && bytes[self.pos] >= 0x80 {
@@ -1528,13 +1544,13 @@ impl<'text> Scanner<'text> {
     fn scan_identifier(&mut self) -> SyntaxKind {
         let start = self.pos;
         let rest = &self.text.as_bytes()[start + 1..self.end];
-        self.pos = start + 1 + ascii_identifier_run(rest);
+        self.pos = start + 1 + ascii_alphanumeric_run(rest);
         self.value_source(start, self.pos);
         if self
             .byte_at(self.pos)
-            .is_some_and(|byte| byte == b'\\' || byte >= 0x80)
+            .is_some_and(|byte| byte == b'$' || byte == b'_' || byte == b'\\' || byte >= 0x80)
         {
-            return self.scan_identifier_with_unicode_or_escape();
+            return self.scan_identifier_tail();
         }
         self.token =
             keywords::keyword_prefix(&self.text.as_bytes()[start..self.end], self.pos - start)
@@ -1544,7 +1560,7 @@ impl<'text> Scanner<'text> {
 
     #[cold]
     #[inline(never)]
-    fn scan_identifier_with_unicode_or_escape(&mut self) -> SyntaxKind {
+    fn scan_identifier_tail(&mut self) -> SyntaxKind {
         self.scan_identifier_parts();
         self.finish_identifier_token()
     }

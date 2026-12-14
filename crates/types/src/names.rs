@@ -207,7 +207,7 @@ pub fn interned_names() -> (usize, usize) {
 }
 
 /// A thread's cache of the escaped names its parses look up. A name of at
-/// most 16 bytes is keyed exactly by its length and two overlapping
+/// most 16 bytes is keyed exactly by its length and two zero-padded
 /// little-endian words, so a hit is a hash multiply and three word compares;
 /// a longer one by its hash, its length and its text. A parse holds the
 /// cache ([`HeldNameCache`]), so a lookup takes no thread-local access, no
@@ -275,9 +275,43 @@ fn short_key(bytes: &[u8]) -> (u64, u64) {
 pub(crate) fn short_text_slot(bytes: &[u8], bits: u32) -> (u64, u64, usize) {
     debug_assert!(bytes.len() <= 16);
     let (a, b) = short_key(bytes);
-    let hash =
-        (a ^ b.rotate_left(29) ^ (bytes.len() as u64) << 59).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (a, b, (hash >> (64 - bits)) as usize)
+    (a, b, short_slot_index(a, b, bytes.len(), bits))
+}
+
+#[inline(always)]
+fn short_slot_index(a: u64, b: u64, len: usize, bits: u32) -> usize {
+    let hash = (a ^ b.rotate_left(29) ^ (len as u64) << 59).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (hash >> (64 - bits)) as usize
+}
+
+/// Two exact words of the name, zero padded. An identifier in source
+/// usually has 16 readable bytes at its start. Ignore every byte after
+/// the name, including any partial UTF-8 character there. At the end of
+/// a file or for a standalone string, pad explicitly if necessary.
+#[inline(always)]
+fn short_name_key(source: &[u8], len: usize) -> (u64, u64) {
+    const MASKS: [u128; 17] = {
+        let mut masks = [0; 17];
+        let mut i = 1;
+        while i <= 16 {
+            masks[i] = u128::MAX >> (128 - 8 * i);
+            i += 1;
+        }
+        masks
+    };
+    let value = if let Some(&block) = source.first_chunk::<16>() {
+        u128::from_le_bytes(block) & MASKS[len]
+    } else {
+        padded_name(&source[..len])
+    };
+    (value as u64, (value >> 64) as u64)
+}
+
+#[inline(never)]
+fn padded_name(bytes: &[u8]) -> u128 {
+    let mut block = [0; 16];
+    block[..bytes.len()].copy_from_slice(bytes);
+    u128::from_le_bytes(block)
 }
 
 impl NameCache {
@@ -311,11 +345,18 @@ impl NameCache {
     /// The id of `raw` escaped. A name the escape changes (a leading `__`)
     /// is not cached.
     #[inline]
-    fn escaped_id(&mut self, bytes: &[u8], intern: impl FnOnce(Option<u64>) -> u32) -> u32 {
-        if bytes.len() <= 16 {
-            let (a, b, index) = short_text_slot(bytes, NAME_CACHE_BITS);
+    fn escaped_id(
+        &mut self,
+        source: &[u8],
+        len: usize,
+        intern: impl FnOnce(Option<u64>) -> u32,
+    ) -> u32 {
+        let bytes = &source[..len];
+        if len <= 16 {
+            let (a, b) = short_name_key(source, len);
+            let index = short_slot_index(a, b, len, NAME_CACHE_BITS);
             let slot = &mut self.short[index];
-            if slot.len as usize == bytes.len() && slot.a == a && slot.b == b {
+            if slot.a == a && slot.b == b && slot.len as usize == len {
                 debug_assert_eq!(tsc_store::names::text(slot.id), bytes);
                 return slot.id;
             }
@@ -393,9 +434,11 @@ impl HeldNameCache {
     pub fn escape(&mut self, raw: JsStr<'_>) -> crate::EscapedName {
         crate::perf::name_site(std::panic::Location::caller());
         crate::perf::bump(crate::perf::PerfCounter::NamesEscapeCalls);
-        crate::EscapedName::from_index(self.cache.escaped_id(raw.as_bytes(), |hash| {
-            crate::escaped_name::escaped_id(raw, hash)
-        }))
+        crate::EscapedName::from_index(self.cache.escaped_id(
+            raw.as_bytes(),
+            raw.as_bytes().len(),
+            |hash| crate::escaped_name::escaped_id(raw, hash),
+        ))
     }
 
     /// Escape the scalar token at these source offsets. Exact byte equality
@@ -409,11 +452,13 @@ impl HeldNameCache {
     ) -> crate::EscapedName {
         crate::perf::name_site(std::panic::Location::caller());
         crate::perf::bump(crate::perf::PerfCounter::NamesEscapeCalls);
-        let bytes = &source.as_bytes()[range.clone()];
+        let suffix = &source.as_bytes()[range.start..];
         debug_assert!(source.is_char_boundary(range.start) && source.is_char_boundary(range.end));
-        crate::EscapedName::from_index(self.cache.escaped_id(bytes, |hash| {
-            crate::escaped_name::escaped_str_id(&source[range], hash)
-        }))
+        crate::EscapedName::from_index(self.cache.escaped_id(
+            suffix,
+            range.end - range.start,
+            |hash| crate::escaped_name::escaped_str_id(&source[range], hash),
+        ))
     }
 
     /// Escape a scalar token while retaining its UTF-8 validity through a
@@ -423,7 +468,7 @@ impl HeldNameCache {
     pub fn escape_str(&mut self, raw: &str) -> crate::EscapedName {
         crate::perf::name_site(std::panic::Location::caller());
         crate::perf::bump(crate::perf::PerfCounter::NamesEscapeCalls);
-        crate::EscapedName::from_index(self.cache.escaped_id(raw.as_bytes(), |hash| {
+        crate::EscapedName::from_index(self.cache.escaped_id(raw.as_bytes(), raw.len(), |hash| {
             crate::escaped_name::escaped_str_id(raw, hash)
         }))
     }

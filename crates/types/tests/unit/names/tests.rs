@@ -1,8 +1,8 @@
 use super::*;
 use crate::EscapedName;
 
-/// Texts across the cache's keys: empty, every short length (1–3 bytes by
-/// their bytes, 4–7 and 8–16 by two overlapping words), 17–24 bytes (text
+/// Texts across the cache's keys: empty, every short length (up to 16
+/// bytes, including both words of the padded key), 17–24 bytes (text
 /// kept in the slot), longer (text compared with the table's), multi-byte
 /// UTF-8, and the `__` names the escape changes.
 fn texts() -> Vec<String> {
@@ -190,4 +190,35 @@ fn long_name_misses_share_the_scalar_and_js_identity_across_threads() {
         let ours = run(true);
         assert_eq!(ours, other.join().unwrap());
     });
+}
+
+#[test]
+fn short_name_keys_exclude_trailing_bytes_and_distinguish_lengths() {
+    for len in 0..=16 {
+        let name = &b"0123456789abcdef"[..len];
+        let mut padded = [0; 16];
+        padded[..len].copy_from_slice(name);
+        let key = u128::from_le_bytes(padded);
+        for suffix in [0, 1, 0x7f, 0x80, 0xff] {
+            let mut input = [suffix; 32];
+            input[..len].copy_from_slice(name);
+            for end in len..=32 {
+                assert_eq!(
+                    short_name_key(&input[..end], len),
+                    (key as u64, (key >> 64) as u64)
+                );
+            }
+        }
+    }
+    let mut held = HeldNameCache::take();
+    for len in 0..=16 {
+        let name = "\0".repeat(len);
+        let source = format!("π{name}壱弐参四五六七八九");
+        let start = "π".len();
+        let id = held.escape_source_range(&source, start..start + len);
+        assert_eq!(id.as_str(), Some(&*name));
+        assert_eq!(held.escape_str(&name), id);
+        assert_eq!(held.escape(JsStr::from_str(&name)), id);
+        assert_eq!(held.escape_source_range(&name, 0..len), id);
+    }
 }

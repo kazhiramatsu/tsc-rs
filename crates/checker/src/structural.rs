@@ -4931,7 +4931,7 @@ impl<'a> CheckerState<'a> {
             .links
             .read_ty(ty, |links| links.resolved_members.resolved())
         {
-            match self.lookup_member(members, key) {
+            match self.lookup_member(ty, members, key) {
                 None if skip_augment => return Ok(None),
                 None => return self.resolved_property_fallback(ty, members, key),
                 hit => hit,
@@ -5201,6 +5201,7 @@ impl<'a> CheckerState<'a> {
 
     /// The same value-member and global-fallback rules as getPropertyOfType.
     /// Reentrant relations can replace or retract a retained table.
+    #[inline(always)]
     fn get_resolved_property(
         &mut self,
         source: Option<ResolvedPropertySource>,
@@ -5216,7 +5217,7 @@ impl<'a> CheckerState<'a> {
                 Some(source.members)
             );
             let key = HashedName::new(name);
-            match self.lookup_member(source.members, key) {
+            match self.lookup_member(ty, source.members, key) {
                 Some(symbol) if self.symbol_flags(symbol).intersects(SymbolFlags::VALUE) => {
                     return Ok(Some(symbol));
                 }

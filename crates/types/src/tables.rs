@@ -533,8 +533,9 @@ impl InstantiationCache {
 }
 
 pub struct TypeTables {
-    /// The checker's types, in the type store (see [`TypeTables::new`]); a
-    /// type's identity is its index here.
+    /// A type's zero-based identity is its creation index. Store it at
+    /// `TypeId::position()` so every read can use the nonzero word directly.
+    /// Slot zero is padding, never counted as a type or handed to callers.
     types: StoreVec<Type>,
     /// The lease of the list's store positions, held while the list uses
     /// them.
@@ -1043,7 +1044,7 @@ impl TypeTables {
         // untouched tail is address space, so the records' bytes are the
         // length's.
         let mut usage = TypesMemory {
-            types: self.types.len(),
+            types: self.len(),
             type_bytes: self.types.len() * std::mem::size_of::<Type>(),
             type_record_heap_bytes: self.types.heap_capacity_bytes(),
             ..TypesMemory::default()
@@ -1359,7 +1360,12 @@ impl TypeTables {
     /// tsc-hash: 8c00f116e39f7085c9e81dd1e3e17f04ab51ff0630b2c75228a12d38c03ef0e6
     /// tsc-span: _tsc.js:50095-50102
     pub fn create_type(&mut self, flags: TypeFlags, data: TypeData) -> TypeId {
-        let id = TypeId::new(self.types.len() as u32);
+        if self.types.is_empty() {
+            self.types
+                .push(Type::new(TypeFlags::OBJECT, TypeData::PLAIN_OBJECT));
+        }
+        let id =
+            TypeId::from_position(self.types.len() as u32).expect("identity index out of range");
         self.types.push(Type::new(flags, data));
         id
     }
@@ -1740,15 +1746,14 @@ impl TypeTables {
         })
     }
 
-    /// The record of `id`: one load from the type store (a type's identity
-    /// is its index in this checker's list, which never moves).
+    /// The id already holds the record's offset in the checker's type store.
     #[inline(always)]
     pub fn type_of(&self, id: TypeId) -> &Type {
-        self.types.record(id.index())
+        self.types.record(id.position())
     }
 
     pub fn type_mut(&mut self, id: TypeId) -> &mut Type {
-        &mut self.types[id.index() as usize]
+        &mut self.types[id.position() as usize]
     }
 
     /// tsc `TypeParameter.target`: the parameter `ty` is a clone of; `None`
@@ -1799,11 +1804,11 @@ impl TypeTables {
     }
 
     pub fn len(&self) -> usize {
-        self.types.len()
+        self.types.len().saturating_sub(1)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.types.is_empty()
+        self.types.len() <= 1
     }
 
     pub fn flags_of(&self, id: TypeId) -> TypeFlags {
@@ -2378,15 +2383,17 @@ impl TypeTables {
 
     /// The list keeps the low 32 bits of the hash in its header.
     fn intern_uncached_list(&mut self, types: &[TypeId], hash: u64) -> TypeListId {
-        if let Some(&id) = self.list_ids.find(hash, |&id| list_at(id) == types) {
-            return id;
-        }
-        let list = self.arena.alloc_list_with_extra(types, hash as u32);
-        self.list_bytes += (8 + std::mem::size_of_val(types)).next_multiple_of(8);
-        let id = TypeListId::from_position(list.raw()).expect("an arena handle is nonzero");
-        self.list_ids
-            .insert_unique(hash, id, |&id| stored_list_hash(id));
-        id
+        // Keep the vacant slot while allocating the list. The arena
+        // allocation cannot insert another key into this table.
+        *self
+            .list_ids
+            .entry(hash, |&id| list_at(id) == types, |&id| stored_list_hash(id))
+            .or_insert_with(|| {
+                let list = self.arena.alloc_list_with_extra(types, hash as u32);
+                self.list_bytes += (8 + std::mem::size_of_val(types)).next_multiple_of(8);
+                TypeListId::from_position(list.raw()).expect("an arena handle is nonzero")
+            })
+            .get()
     }
 
     /// Take the tables over on the current thread: a thread that receives

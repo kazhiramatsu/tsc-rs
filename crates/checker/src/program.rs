@@ -1855,6 +1855,7 @@ impl<'a> ProgramBinder<'a> {
     /// resolution asks at every enclosing function, block and module of
     /// every name it resolves). A legacy borrowed-binder entry (unit-test
     /// callers) owns its bind data and is asked scope by scope.
+    #[inline(always)]
     pub(crate) fn locals_of_in_walk(
         &self,
         scope: NodeId,
@@ -1865,7 +1866,7 @@ impl<'a> ProgramBinder<'a> {
             self.debug_assert_no_locals(scope);
             return None;
         }
-        let slot = &mut recent.slots[scope.index() as usize % recent.slots.len()];
+        let slot = &mut recent.slots[scope.position() as usize % recent.slots.len()];
         if let Some((saved, locals)) = *slot {
             if saved == scope {
                 debug_assert!(self
@@ -1963,7 +1964,15 @@ impl<'a> ProgramBinder<'a> {
     /// `node.symbol` property access.
     #[inline(always)]
     pub fn node_symbol(&self, node: NodeId) -> Option<SymbolId> {
-        tsc_binder::published_node_symbol(node)
+        tsc_binder::published_node_symbol(node).unwrap_or_else(|_| self.symbol_at_file_edge(node))
+    }
+
+    // At a source boundary a directory word may straddle two files.
+    // Only the owner can read its own partial word.
+    #[inline(never)]
+    fn symbol_at_file_edge(&self, node: NodeId) -> Option<SymbolId> {
+        let file = self.try_file_index_of_node(node)?;
+        self.file(file).node_symbol.get(&node).copied()
     }
 
     /// The binder's mutable node-flags view (ContainsThis etc.).

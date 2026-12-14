@@ -10064,6 +10064,7 @@ impl<'text> Parser<'text> {
     // Diagnostic arguments use current_token_value instead, including literals.
     /// The escaped name of the current identifier token (tsc factory
     /// createIdentifier: escapedText is the ESCAPED form; idText stays raw).
+    #[inline(always)]
     fn current_token_name(&mut self) -> tsc_types::EscapedName {
         if let Some(range) = self.scanner.token_value_source_range() {
             if !range.is_empty() {

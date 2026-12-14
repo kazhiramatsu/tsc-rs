@@ -255,14 +255,20 @@ fn repeated_symbol_type_reads_observe_writes_and_page_release() {
             SymbolTypeLookup::Common(expected)
         );
     };
+    let slot = RecentSymbolTypes::slot(a);
+    assert_eq!(RecentSymbolTypes::slot(b), slot);
     links.set_fresh_symbol_type(a, LinkSlot::Resolved(first));
+    assert_eq!(links.recent_symbol_types.0[slot], Some((a, first)));
     links.set_fresh_symbol_type(b, LinkSlot::Resolved(next));
+    assert_eq!(links.recent_symbol_types.0[slot], Some((b, next)));
     read(&mut links, a, Some(first));
     read(&mut links, b, Some(next));
     read(&mut links, a, Some(first));
     links.overwrite_symbol_type_for_binding_element(0, a, next);
+    assert_eq!(links.recent_symbol_types.0[slot], Some((a, next)));
     read(&mut links, a, Some(next));
     links.set_symbol_type_contextual(0, a, LinkSlot::Vacant);
+    assert_eq!(links.recent_symbol_types.0[slot], None);
     read(&mut links, a, None);
     read(&mut links, b, Some(next));
     links.release_paged_record_buffers();
@@ -427,7 +433,8 @@ fn outer_parameters_keep_empty_lists_and_overwrites_across_collisions() {
     links.set_node_outer_type_parameters(b, list);
     assert_eq!(links.node_outer_type_parameters(a), Some(empty));
     assert_eq!(
-        links.node_cold.outer_type_parameters.slots[5],
+        links.node_cold.outer_type_parameters.slots
+            [a.position() as usize % OuterTypeParameters::SLOTS],
         Some((a, empty))
     );
     assert_eq!(links.node_outer_type_parameters(b), Some(list));
@@ -811,9 +818,11 @@ fn dense_links_grow_to_a_far_write_with_unset_records_between() {
     let mut links = LinksTables::default();
     let far = TypeId::new(40);
     links.set_fresh_type_members(far, LinkSlot::Vacant);
-    assert_eq!(links.ty.records.len(), 41);
+    assert_eq!(links.ty.records.len(), 42);
+    assert_eq!(links.ty.memory_usage().0, 41);
     links.set_type_members(0, TypeId::new(3), LinkSlot::Vacant);
-    assert_eq!(links.ty.records.len(), 41);
+    assert_eq!(links.ty.records.len(), 42);
+    assert_eq!(links.ty.memory_usage().0, 41);
     let symbol = SymbolId::new(tsc_types::TRANSIENT_SYMBOL_BIT | 30);
     links.set_symbol_check_flags(0, symbol, tsc_types::CheckFlags::INSTANTIATED);
     assert_eq!(links.transient_symbols.len(), 31);

@@ -28,7 +28,7 @@ impl<'a> CheckerState<'a> {
     /// tsgo checker.getCombinedNodeFlagsCached (checker.go:19104).
     pub(crate) fn get_combined_node_flags_cached(&self, node: NodeId) -> NodeFlags {
         let slot = &self.combined_node_flags_cache
-            [node.index() as usize % self.combined_node_flags_cache.len()];
+            [node.position() as usize % self.combined_node_flags_cache.len()];
         if let Some((saved, flags)) = slot.get() {
             if saved == node {
                 debug_assert_eq!(flags, node_util::get_combined_node_flags(&Published, node));

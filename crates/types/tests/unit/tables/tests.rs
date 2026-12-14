@@ -9,6 +9,39 @@ fn tables() -> TypeTables {
 }
 
 #[test]
+fn type_positions_preserve_creation_indices_in_the_store_and_on_the_heap() {
+    let tiny = IdentityDomain::with_limits(crate::IdentityLimits {
+        type_end: 128,
+        ..Default::default()
+    })
+    .unwrap();
+    for (domain, leased) in [(IdentityDomain::new(), true), (tiny, false)] {
+        let mut tables = TypeTables::new(true, false, &domain);
+        assert_eq!(tables.lease.is_some(), leased);
+        assert_eq!(tables.intrinsics.any.index(), 0);
+        assert_eq!(tables.type_of(TypeId::new(0)).flags, TypeFlags::ANY);
+        let start = tables.len();
+        for i in 0..2048 {
+            let id = tables.create_type(TypeFlags::OBJECT, TypeData::PLAIN_OBJECT);
+            assert_eq!(id.index() as usize, start + i);
+            tables.type_mut(id).symbol = Some(SymbolId::new(i as u32));
+        }
+        assert_eq!(tables.len(), start + 2048);
+        assert_eq!(tables.memory_usage().types, tables.len());
+        for i in 0..2048 {
+            let id = TypeId::new((start + i) as u32);
+            assert_eq!(tables.type_of(id).symbol, Some(SymbolId::new(i as u32)));
+        }
+        let _finished = tables.take_finished_storage();
+        assert_eq!(tables.len(), 0);
+        assert!(tables.is_empty());
+        let first = tables.create_type(TypeFlags::OBJECT, TypeData::PLAIN_OBJECT);
+        assert_eq!(first.index(), 0);
+        assert_eq!(tables.type_of(first).flags, TypeFlags::OBJECT);
+    }
+}
+
+#[test]
 fn a_cursor_reads_an_interned_list_and_stops_at_its_end() {
     let mut tables = tables();
     let a = tables.intrinsics.number;

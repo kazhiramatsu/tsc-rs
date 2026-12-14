@@ -783,7 +783,7 @@ impl OuterTypeParameters {
     fn get(&mut self, declaration: NodeId) -> Option<tsc_types::TypeListId> {
         let slot = self
             .slots
-            .get_mut(declaration.index() as usize % Self::SLOTS)?;
+            .get_mut(declaration.position() as usize % Self::SLOTS)?;
         if let Some((key, list)) = *slot {
             if key == declaration {
                 return Some(list);
@@ -799,7 +799,7 @@ impl OuterTypeParameters {
         if self.slots.is_empty() {
             self.slots = vec![None; Self::SLOTS];
         }
-        self.slots[declaration.index() as usize % Self::SLOTS] = Some((declaration, list));
+        self.slots[declaration.position() as usize % Self::SLOTS] = Some((declaration, list));
     }
 
     fn memory_usage(&self) -> (usize, usize) {
@@ -989,17 +989,17 @@ struct PersistentSymbolLinks {
 const _: () = assert!(std::mem::size_of::<PersistentSymbolLinks>() == 12);
 
 /// Recent resolved value types of binder symbols. A hit avoids both
-/// levels of the paged table. Every write goes through symbol_type_mut,
-/// which invalidates the slot before giving out the mutable reference.
+/// levels of the paged table. Every persistent write goes through
+/// `update_symbol_type`, which records the result or clears the slot.
 #[derive(Debug)]
 struct RecentSymbolTypes(Box<[Option<(SymbolId, TypeId)>; Self::SLOTS]>);
 
 impl RecentSymbolTypes {
-    const SLOTS: usize = 256;
+    const SLOTS: usize = 1024;
 
     #[inline]
     fn slot(id: SymbolId) -> usize {
-        id.index() as usize % Self::SLOTS
+        id.position() as usize % Self::SLOTS
     }
 }
 
@@ -1428,7 +1428,7 @@ impl RecentApparentTypes {
 
     #[inline]
     fn lookup(&mut self, id: TypeId, values: &SparseMemo<TypeId, TypeId>) -> Option<TypeId> {
-        let slot = &mut self.0[id.index() as usize % Self::SLOTS];
+        let slot = &mut self.0[id.position() as usize % Self::SLOTS];
         if let Some((key, value)) = *slot {
             if key == id {
                 debug_assert_eq!(values.resolved(id), Some(value));
@@ -1442,7 +1442,7 @@ impl RecentApparentTypes {
 
     #[inline]
     fn set(&mut self, id: TypeId, value: TypeId) {
-        self.0[id.index() as usize % Self::SLOTS] = Some((id, value));
+        self.0[id.position() as usize % Self::SLOTS] = Some((id, value));
     }
 }
 
@@ -1874,10 +1874,9 @@ const REGION_SYMBOL_CHUNKS: usize = REGION_SYMBOL_RECORDS.div_ceil(SYMBOL_CHUNK_
 /// indices 34 million.
 const DENSE_PAGES: usize = 1 << 18;
 
-/// Links of a checker's own types, by type index: a checker's type ids are
-/// dense from zero, so the records sit in one vector (an unwritten record
-/// in range is the default, tsc's unset fields) and a read is a bounds
-/// check and a load.
+/// Links of a checker's own types, indexed by the nonzero word of a
+/// TypeId, just like the types themselves. The unused first record saves
+/// a subtraction on each probe. Unwritten records have tsc's unset fields.
 #[derive(Debug, Default)]
 struct DenseLinks<T> {
     records: Vec<T>,
@@ -1886,13 +1885,13 @@ struct DenseLinks<T> {
 impl<T: Default> DenseLinks<T> {
     #[inline]
     fn get(&self, id: TypeId) -> Option<&T> {
-        self.records.get(id.index() as usize)
+        self.records.get(id.position() as usize)
     }
 
     /// The record for `id`, grown on the first write past the end.
     #[inline]
     fn slot(&mut self, id: TypeId) -> &mut T {
-        let index = id.index() as usize;
+        let index = id.position() as usize;
         // A record a push: a new type adds one, and a fill of a run goes
         // through a memset call even for one record.
         while self.records.len() <= index {
@@ -1902,7 +1901,8 @@ impl<T: Default> DenseLinks<T> {
     }
 
     fn reserve(&mut self, additional: usize) {
-        self.records.reserve(additional);
+        let first = self.records.is_empty() && additional != 0;
+        self.records.reserve(additional + usize::from(first));
     }
 
     /// Records and their bytes (memory accounting). The vector is reserved
@@ -1910,7 +1910,7 @@ impl<T: Default> DenseLinks<T> {
     /// length.
     fn memory_usage(&self) -> (usize, usize) {
         (
-            self.records.len(),
+            self.records.len().saturating_sub(1),
             self.records.len() * std::mem::size_of::<T>(),
         )
     }
@@ -3192,17 +3192,23 @@ impl LinksTables {
         }
     }
 
-    /// `links.type` of any symbol, for writing.
+    /// Apply a single slot write. A later lookup can use the resolved
+    /// value immediately, even on the first read after publication.
     #[inline]
-    fn symbol_type_mut(&mut self, id: SymbolId) -> &mut ValueSlot<TypeId> {
+    fn update_symbol_type(&mut self, id: SymbolId, write: impl FnOnce(&mut ValueSlot<TypeId>)) {
         if transient_index(id).is_some() {
-            &mut self.transient_symbol_mut(id).type_of_symbol
-        } else {
-            self.recent_symbol_types.0[RecentSymbolTypes::slot(id)] = None;
-            &mut self
-                .persistent_symbols
-                .slot(PersistentSymbol(id))
-                .type_of_symbol
+            write(&mut self.transient_symbol_mut(id).type_of_symbol);
+            return;
+        }
+        let slot = &mut self
+            .persistent_symbols
+            .slot(PersistentSymbol(id))
+            .type_of_symbol;
+        write(slot);
+        // Far ids have a distinct lookup result, even when resolved.
+        if (id.index() as usize) < DENSE_PAGES * PAGE_IDS {
+            self.recent_symbol_types.0[RecentSymbolTypes::slot(id)] =
+                slot.resolved().map(|ty| (id, ty));
         }
     }
 
@@ -3456,9 +3462,10 @@ impl LinksTables {
         id: SymbolId,
         value: TypeId,
     ) {
-        let slot = self.symbol_type_mut(id);
-        note_resolving_transition(slot.is_resolving(), false);
-        *slot = LinkSlot::Resolved(value).into();
+        self.update_symbol_type(id, |slot| {
+            note_resolving_transition(slot.is_resolving(), false);
+            *slot = LinkSlot::Resolved(value).into();
+        });
     }
 
     /// tsrs-native: Rust Links-table protocol for tsc's direct mutable
@@ -3956,7 +3963,7 @@ impl LinksTables {
         id: SymbolId,
         value: LinkSlot<TypeId>,
     ) {
-        Self::write_value_slot(self.symbol_type_mut(id), value);
+        self.update_symbol_type(id, |slot| Self::write_value_slot(slot, value));
     }
 
     /// Retain a completed declaration-owned value type across completed
@@ -3970,7 +3977,7 @@ impl LinksTables {
         id: SymbolId,
         value: LinkSlot<TypeId>,
     ) {
-        Self::write_value_slot(self.symbol_type_mut(id), value);
+        self.update_symbol_type(id, |slot| Self::write_value_slot(slot, value));
     }
 
     /// tsrs-native: candidate-local contextual symbol initialization.
@@ -3985,9 +3992,10 @@ impl LinksTables {
         id: SymbolId,
         value: LinkSlot<TypeId>,
     ) {
-        let slot = self.symbol_type_mut(id);
-        note_resolving_transition(slot.is_resolving(), value.is_resolving());
-        *slot = value.into();
+        self.update_symbol_type(id, |slot| {
+            note_resolving_transition(slot.is_resolving(), value.is_resolving());
+            *slot = value.into();
+        });
     }
 
     /// tsrs-native: fresh synthetic-symbol initialization.
@@ -3996,7 +4004,7 @@ impl LinksTables {
     /// symbol. The symbol and this slot form one semantic object, so
     /// construction is safe inside a candidate trial.
     pub fn set_fresh_symbol_type(&mut self, id: SymbolId, value: LinkSlot<TypeId>) {
-        Self::write_value_slot(self.symbol_type_mut(id), value);
+        self.update_symbol_type(id, |slot| Self::write_value_slot(slot, value));
     }
 
     /// tsrs-native: links-table setter (tsc plain property write).
@@ -4012,7 +4020,7 @@ impl LinksTables {
         id: SymbolId,
         value: TypeId,
     ) {
-        *self.symbol_type_mut(id) = LinkSlot::Resolved(value).into();
+        self.update_symbol_type(id, |slot| *slot = LinkSlot::Resolved(value).into());
     }
 
     /// tsrs-native: Rust Links-table protocol for tsc's direct mutable

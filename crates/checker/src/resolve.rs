@@ -106,6 +106,7 @@ impl<'a> CheckerState<'a> {
     /// own flags and finally the resolved alias chain. Keeping this separate
     /// from the table borrow lets globals and lexical tables share the exact
     /// same meaning filter without cloning either table.
+    #[inline(always)]
     pub(crate) fn get_symbol_with_meaning(
         &mut self,
         symbol: SymbolId,
@@ -3255,8 +3256,9 @@ impl<'a> CheckerState<'a> {
 
 /// [`CheckerState::is_type_node_kind`] without a checker: the test reads the
 /// kind alone.
-pub(crate) fn type_node_kind(kind: SyntaxKind) -> bool {
-    (kind >= SyntaxKind::TypePredicate && kind <= SyntaxKind::ImportType)
+pub(crate) const fn type_node_kind(kind: SyntaxKind) -> bool {
+    (kind.value() >= SyntaxKind::TypePredicate.value()
+        && kind.value() <= SyntaxKind::ImportType.value())
         || matches!(
             kind,
             SyntaxKind::AnyKeyword
