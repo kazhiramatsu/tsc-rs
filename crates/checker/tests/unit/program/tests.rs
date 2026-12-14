@@ -936,6 +936,8 @@ fn snapshot_owner_routes_are_shared_across_concurrent_sessions_and_clones() {
     );
     let a_node = a.source().root;
     let b_node = b.source().root;
+    let a_symbol = SymbolId::new(a.data.symbols.base());
+    let b_symbol = SymbolId::new(b.data.symbols.base());
     let first = ProgramSnapshot::new(vec![Arc::clone(&a), Arc::clone(&b)], 0).unwrap();
     let cloned = first.clone();
     assert!(first.owner_routes.get().is_none());
@@ -946,10 +948,8 @@ fn snapshot_owner_routes_are_shared_across_concurrent_sessions_and_clones() {
         assert!(Arc::ptr_eq(&left.node_owners, &right.node_owners));
         assert!(Arc::ptr_eq(&left.symbol_owners, &right.symbol_owners));
         assert!(Arc::ptr_eq(&left.node_files.pages, &right.node_files.pages));
-        assert!(Arc::ptr_eq(
-            &left.symbol_files.pages,
-            &right.symbol_files.pages
-        ));
+        assert_eq!(left.file_index_of_symbol(a_symbol), Some(0));
+        assert_eq!(right.file_index_of_symbol(b_symbol), Some(1));
         assert_eq!(left.file_index_of_node(a_node), 0);
         assert_eq!(right.file_index_of_node(b_node), 1);
     });
@@ -957,6 +957,9 @@ fn snapshot_owner_routes_are_shared_across_concurrent_sessions_and_clones() {
     let left = ProgramBinder::from_snapshot(&first);
     let right = ProgramBinder::from_snapshot(&reordered);
     assert!(!Arc::ptr_eq(&left.node_owners, &right.node_owners));
+    assert_eq!(left.file_index_of_symbol(a_symbol), Some(0));
+    assert_eq!(right.file_index_of_symbol(a_symbol), Some(1));
+    assert_eq!(right.file_index_of_symbol(b_symbol), Some(0));
     assert_eq!(left.file_index_of_node(a_node), 0);
     assert_eq!(right.file_index_of_node(a_node), 1);
     drop(left);
@@ -965,6 +968,20 @@ fn snapshot_owner_routes_are_shared_across_concurrent_sessions_and_clones() {
         ProgramBinder::from_snapshot(&cloned).file_index_of_node(b_node),
         1
     );
+}
+
+#[test]
+#[should_panic(expected = "(file 0) mutated post-bind")]
+fn a_published_symbol_rejects_a_write_with_its_file_index() {
+    let document = bound_document_for_snapshot(
+        "/a.ts",
+        TextSnapshot::new("export const x = 1;".to_owned(), Default::default()),
+        &IdentityDomain::new(),
+    );
+    let symbol = SymbolId::new(document.data.symbols.base());
+    let snapshot = ProgramSnapshot::new(vec![document], 0).unwrap();
+    let mut binder = ProgramBinder::from_snapshot(&snapshot);
+    binder.symbol_mut(symbol).flags = SymbolFlags::NONE;
 }
 
 #[test]
@@ -1568,6 +1585,7 @@ fn a_scope_walk_routes_to_its_files_locals_once_and_reads_the_same_tables() {
     ];
     let snapshot = ProgramSnapshot::new(documents, 0).unwrap();
     let program = ProgramBinder::from_snapshot(&snapshot);
+    let mut recent = RecentScopes::default();
     for (file, deep) in [(0, "deepA"), (1, "deepB")] {
         let start = program
             .source(file)
@@ -1586,11 +1604,17 @@ fn a_scope_walk_routes_to_its_files_locals_once_and_reads_the_same_tables() {
         let mut scopes_with_locals = 0;
         let mut current = Some(start);
         while let Some(node) = current {
-            let in_walk = program.locals_of_in_walk(node, &mut walk);
+            let in_walk = program.locals_of_in_walk(node, &mut recent, &mut walk);
             let routed = program.locals_of(node);
             match (in_walk, routed) {
                 (Some(kept), Some(table)) => {
                     assert!(std::ptr::eq(kept, table));
+                    let mut next = WalkLocals::default();
+                    let cached = program
+                        .locals_of_in_walk(node, &mut recent, &mut next)
+                        .unwrap();
+                    assert!(std::ptr::eq(cached, table));
+                    assert!(next.0.is_none(), "a repeated scope needs no file route");
                     scopes_with_locals += 1;
                 }
                 (None, None) => {}

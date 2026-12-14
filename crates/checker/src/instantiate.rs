@@ -62,6 +62,14 @@ pub enum DeferredMapperTargets {
 pub struct MapperList(tsc_arena::Ref<tsc_arena::List<TypeId>>);
 
 impl MapperList {
+    /// TypeTables interns exactly this list representation in the same
+    /// checker arena. Its extra header word is a hash. Mappers only read
+    /// the immutable items, which live as long as the mapper records.
+    #[inline]
+    fn interned(id: tsc_types::TypeListId) -> Self {
+        Self(stored(tsc_arena::Ref::from_raw(id.position())))
+    }
+
     /// The list's types. The checker's arena outlives every use.
     #[inline(always)]
     fn types(self) -> &'static [TypeId] {
@@ -109,12 +117,27 @@ fn stored<T>(position: Option<T>) -> T {
 pub(crate) struct MapperStore {
     count: usize,
     list_bytes: usize,
+    // Only the immutable input lists are shared. The records themselves
+    // have distinct identities and independent inference lifetime flags.
+    // A collision forgets a handle. The arena still owns every list.
+    reference_sources: [Option<(tsc_types::TypeListId, TypeId, MapperList)>; 32],
+    conditional_sources: [Option<(tsc_types::ConditionalRootId, MapperList)>; 32],
 }
 
 impl MapperStore {
     #[inline(always)]
     fn record(id: MapperId) -> &'static MapperRecord {
         stored(tsc_arena::Ref::<MapperRecord>::from_raw(id.position())).get()
+    }
+
+    /// Inspect only the low byte. Materializing all mapper variants just
+    /// to test this would duplicate the decode in the mapping operation.
+    #[inline]
+    fn is_direct(id: MapperId) -> bool {
+        matches!(
+            Self::record(id).word.get() & 0xff,
+            MAPPER_SIMPLE | MAPPER_ARRAY
+        )
     }
 
     /// The mapper `id`.
@@ -235,6 +258,42 @@ impl MapperStore {
     ) -> MapperList {
         self.list_bytes += (8 + std::mem::size_of_val(types)).next_multiple_of(8);
         MapperList(arena.alloc_list(types))
+    }
+
+    /// The parameter list and trailing this type of a reference target
+    /// never change. Both handles belong to this checker's type tables.
+    fn reference_sources(
+        &mut self,
+        tables: &tsc_types::TypeTables,
+        parameters: tsc_types::TypeListId,
+        this_type: TypeId,
+    ) -> MapperList {
+        let slot = this_type.position() as usize % self.reference_sources.len();
+        if let Some((params, last, list)) = self.reference_sources[slot] {
+            if (params, last) == (parameters, this_type) {
+                debug_assert_eq!(
+                    list.types().split_last(),
+                    Some((&this_type, tables.list(parameters)))
+                );
+                return list;
+            }
+        }
+        let list = self.store_with_this(&tables.arena, tables.list(parameters), this_type);
+        self.reference_sources[slot] = Some((parameters, this_type, list));
+        list
+    }
+
+    /// Write the reference's trailing this type directly after the prefix.
+    fn store_with_this(
+        &mut self,
+        arena: &tsc_arena::LocalArena,
+        prefix: &[TypeId],
+        last: TypeId,
+    ) -> MapperList {
+        let len = prefix.len() + 1;
+        self.list_bytes += (8 + len * std::mem::size_of::<TypeId>()).next_multiple_of(8);
+        let items = (0..len).map(|i| prefix.get(i).copied().unwrap_or(last));
+        MapperList(arena.alloc_list_from_iter(0, items))
     }
 
     /// The types of a stored mapper list.
@@ -413,6 +472,15 @@ fn js_template_text_capitalize(
     tsc_types::TemplateText::from_utf16_owned(units)
 }
 
+/// Most instantiations have no alias. Carry the uncommon inputs through
+/// the eligibility checks together, without interning before the limit
+/// check or losing the distinction between absent and empty arguments.
+struct InstantiationAlias<'t> {
+    symbol: Option<SymbolId>,
+    arguments: Option<&'t [TypeId]>,
+    known_arguments: Option<tsc_types::TypeListId>,
+}
+
 impl<'a> CheckerState<'a> {
     // A checked-out list belongs to this call until the callback returns.
     // Recursive instantiation checks out another list, so no borrow into a
@@ -454,14 +522,30 @@ impl<'a> CheckerState<'a> {
         Ok(())
     }
 
-    /// Visit every element once. Only a changed list needs scratch storage,
-    /// which stays checked out through the callback and is returned even on error.
+    /// Visit every element once. Keep short inputs on this frame across
+    /// recursive instantiations. Longer lists need a buffer only after a
+    /// difference, returned even on error.
     fn with_changed_instantiation_list<R>(
         &mut self,
         source: tsc_types::TypeListId,
         mapper: MapperId,
         use_list: impl FnOnce(&mut Self, Option<&[TypeId]>) -> CheckResult<R>,
     ) -> CheckResult<R> {
+        match *self.tables.list(source) {
+            [] => return use_list(self, None),
+            [a] => {
+                let item = self.instantiate_type(a, Some(mapper))?;
+                return use_list(self, (item != a).then_some(&[item]));
+            }
+            [a, b] => {
+                let items = [
+                    self.instantiate_type(a, Some(mapper))?,
+                    self.instantiate_type(b, Some(mapper))?,
+                ];
+                return use_list(self, (items != [a, b]).then_some(&items));
+            }
+            _ => {}
+        }
         let mut cursor = self.tables.cursor(source);
         let len = cursor.len();
         while let Some(ty) = cursor.next(&self.tables) {
@@ -550,6 +634,47 @@ impl<'a> CheckerState<'a> {
         self.alloc_mapper(TypeMapper::Simple { source, target })
     }
 
+    /// Both eager and deferred reference members map the declared
+    /// parameters followed by the this type. A reference supplying an
+    /// explicit this argument already owns the full target list. Otherwise
+    /// append the reference itself. Avoid materializing either temporary.
+    pub(crate) fn create_reference_member_mapper(
+        &mut self,
+        parameters: tsc_types::TypeListId,
+        this_type: TypeId,
+        arguments: tsc_types::TypeListId,
+        reference: TypeId,
+    ) -> (Option<MapperId>, TypeId) {
+        let params = self.tables.list(parameters);
+        let args = self.tables.list(arguments);
+        let n = params.len();
+        let explicit = args.len() == n + 1;
+        let this_argument = if explicit { args[n] } else { reference };
+        // The identity test covers the parameter range even when an
+        // error-recovery reference supplies extra arguments.
+        if args.get(..n) == Some(params) && args.get(n).copied().unwrap_or(reference) == this_type {
+            return (None, this_argument);
+        }
+        let mapper = if params.is_empty() {
+            self.make_unary_type_mapper(this_type, args.first().copied().unwrap_or(reference))
+        } else {
+            let sources = self
+                .mappers
+                .reference_sources(&self.tables, parameters, this_type);
+            let targets = if explicit {
+                MapperList::interned(arguments)
+            } else {
+                self.mappers
+                    .store_with_this(&self.tables.arena, args, reference)
+            };
+            self.alloc_mapper(TypeMapper::Array {
+                sources,
+                targets: Some(targets),
+            })
+        };
+        (Some(mapper), this_argument)
+    }
+
     /// tsc-port: makeArrayTypeMapper @6.0.3
     /// tsc-hash: e011653188a06047cc1bd6668dc7b584e0756d94eb7e8a572b0cc9fe88695602
     /// tsc-span: _tsc.js:63362-63364
@@ -595,18 +720,66 @@ impl<'a> CheckerState<'a> {
         }
     }
 
-    pub(crate) fn create_type_mapper_from_stored_sources(
+    /// The instantiation already has both lists. Keep the usual fresh
+    /// mapper identity and the single-parameter representation.
+    fn create_type_mapper_from_lists(
         &mut self,
-        sources: impl FnOnce(&tsc_types::TypeTables) -> &[TypeId],
-        targets: &[TypeId],
+        parameters: tsc_types::TypeListId,
+        arguments: tsc_types::TypeListId,
     ) -> MapperId {
-        let sources = sources(&self.tables);
+        let sources = MapperList::interned(parameters);
+        let targets = MapperList::interned(arguments);
+        if let &[source] = sources.types() {
+            return self.make_unary_type_mapper(source, targets.types()[0]);
+        }
+        self.alloc_mapper(TypeMapper::Array {
+            sources,
+            targets: Some(targets),
+        })
+    }
+
+    /// A conditional root is append-only and its outer parameters are
+    /// immutable for the lifetime of the checker, including across rollback.
+    pub(crate) fn create_conditional_mapper(
+        &mut self,
+        root: tsc_types::ConditionalRootId,
+        targets: &[TypeId],
+        interned_targets: Option<tsc_types::TypeListId>,
+    ) -> MapperId {
+        let sources = self
+            .tables
+            .conditional_root(root)
+            .outer_type_parameters
+            .as_deref()
+            .expect("parameters counted above");
         if sources.len() == 1 {
             return self.make_unary_type_mapper(sources[0], targets[0]);
         }
-        let sources = self.mappers.store_list(&self.tables.arena, sources);
-        let targets = Some(self.alloc_mapper_list(targets));
-        self.alloc_mapper(TypeMapper::Array { sources, targets })
+        let slot = root.position() as usize % self.mappers.conditional_sources.len();
+        let sources = match self.mappers.conditional_sources[slot] {
+            Some((id, list)) if id == root => {
+                debug_assert_eq!(list.types(), sources);
+                list
+            }
+            _ => {
+                let list = self.mappers.store_list(&self.tables.arena, sources);
+                self.mappers.conditional_sources[slot] = Some((root, list));
+                list
+            }
+        };
+        // The conditional-instantiation key already owns these arguments.
+        // A tail call without a key still needs its own stable copy.
+        let targets = match interned_targets {
+            Some(id) => {
+                debug_assert_eq!(self.tables.list(id), targets);
+                MapperList::interned(id)
+            }
+            None => self.alloc_mapper_list(targets),
+        };
+        self.alloc_mapper(TypeMapper::Array {
+            sources,
+            targets: Some(targets),
+        })
     }
 
     /// tsc-port: createTypeEraser @6.0.3
@@ -666,24 +839,19 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getMappedType @6.0.3
     /// tsc-hash: 1de145bdc6a4fc936f2d547c707305081eede73870da72023bc151fa83e65252
     /// tsc-span: _tsc.js:63327-63358
-    #[inline]
+    #[inline(always)]
     fn map_type_with_mapper(&mut self, ty: TypeId, mapper: MapperId) -> CheckResult<TypeId> {
         self.profile_ops[crate::line_profile::OP_MAPPED] += 1;
-        match self.mapper(mapper) {
-            TypeMapper::Simple { source, target } => Ok(if ty == source { target } else { ty }),
-            TypeMapper::Array { sources, targets } => {
-                let Some(index) = self
-                    .mapper_list(sources)
-                    .iter()
-                    .position(|&source| source == ty)
-                else {
-                    return Ok(ty);
-                };
-                Ok(match targets {
-                    Some(targets) => self.mapper_list(targets)[index],
-                    None => self.tables.intrinsics.any,
-                })
-            }
+        if MapperStore::is_direct(mapper) {
+            return Ok(self.map_with_direct_mapper(ty, self.mappers.get(mapper)));
+        }
+        self.map_indirect_type(ty, mapper)
+    }
+
+    /// Recursive, deferred and function mappers can enter the checker again.
+    #[inline(never)]
+    fn map_indirect_type(&mut self, ty: TypeId, mapper: MapperId) -> CheckResult<TypeId> {
+        match self.mappers.get(mapper) {
             TypeMapper::Composite { mapper1, mapper2 } => {
                 self.apply_composite_mapper(ty, mapper1, mapper2)
             }
@@ -692,6 +860,34 @@ impl<'a> CheckerState<'a> {
                 self.map_type_with_mapper(t1, mapper2)
             }
             mapper => self.map_type_with_non_leaf_mapper(ty, mapper),
+        }
+    }
+
+    /// A mapper known to read only its own source and target records.
+    #[inline(always)]
+    fn map_with_direct_mapper(&self, ty: TypeId, mapper: TypeMapper) -> TypeId {
+        match mapper {
+            TypeMapper::Simple { source, target } => {
+                if ty == source {
+                    target
+                } else {
+                    ty
+                }
+            }
+            TypeMapper::Array { sources, targets } => {
+                let Some(index) = self
+                    .mapper_list(sources)
+                    .iter()
+                    .position(|&source| source == ty)
+                else {
+                    return ty;
+                };
+                match targets {
+                    Some(targets) => self.mapper_list(targets)[index],
+                    None => self.tables.intrinsics.any,
+                }
+            }
+            _ => unreachable!("direct mapper"),
         }
     }
 
@@ -1144,12 +1340,6 @@ impl<'a> CheckerState<'a> {
         let (source_check_flags, name_type) = source_links
             .map(|links| (links.check_flags, links.name_type))
             .unwrap_or_default();
-        let source = self.binder.symbol(symbol);
-        let source_flags = source.flags;
-        let escaped_name = source.escaped_name;
-        let declarations = source.declaration_list();
-        let parent = source.parent;
-        let value_declaration = source.value_declaration;
         let check_flags = CheckFlags::INSTANTIATED
             | CheckFlags::from_bits(
                 source_check_flags.bits()
@@ -1159,13 +1349,7 @@ impl<'a> CheckerState<'a> {
                         | CheckFlags::REST_PARAMETER)
                         .bits(),
             );
-        let result = self.binder.create_symbol(source_flags, escaped_name);
-        {
-            let transient = self.binder.symbol_mut(result);
-            transient.set_declarations(declarations);
-            transient.parent = parent;
-            transient.value_declaration = value_declaration;
-        }
+        let result = self.binder.create_instantiated_symbol(symbol);
         self.retain_inference_mapper(Some(mapper));
         self.links.set_symbol_instantiation_links(
             self.speculation_depth,
@@ -1205,11 +1389,9 @@ impl<'a> CheckerState<'a> {
                 .type_of(ty)
                 .symbol
                 .expect("anonymous type instantiation requires a symbol");
-            *self
-                .binder
+            self.binder
                 .symbol(symbol)
-                .declarations()
-                .first()
+                .first_declaration()
                 .expect("couldContainTypeVariables demands declarations")
         };
         let target = if is_reference {
@@ -1406,10 +1588,12 @@ impl<'a> CheckerState<'a> {
                         }
                         Err(miss) => miss,
                     };
-                    let mut new_mapper = state.create_type_mapper_from_stored_sources(
-                        |tables| tables.list(type_parameters),
-                        type_arguments,
+                    debug_assert_eq!(
+                        state.tables.list(miss.arguments()),
+                        type_arguments.as_slice()
                     );
+                    let mut new_mapper =
+                        state.create_type_mapper_from_lists(type_parameters, miss.arguments());
                     // 63496-63498: a SingleSignatureType target (isolated
                     // signature types — constructible since 7.4's contextual
                     // re-key and higher-order paths made getOrCreateTypeFrom-
@@ -2157,6 +2341,12 @@ impl<'a> CheckerState<'a> {
         alias_type_arguments: Option<&[TypeId]>,
         known_alias_arguments: Option<tsc_types::TypeListId>,
     ) -> CheckResult<TypeId> {
+        let alias = InstantiationAlias {
+            symbol: alias_symbol,
+            arguments: alias_type_arguments,
+            known_arguments: known_alias_arguments,
+        };
+        let alias = (alias_symbol.is_some() || alias_type_arguments.is_some()).then_some(&alias);
         let header = self.tables.type_of(ty);
         if header
             .object_flags
@@ -2166,36 +2356,18 @@ impl<'a> CheckerState<'a> {
                 .object_flags
                 .intersects(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES)
             {
-                return self.instantiate_eligible_type(
-                    ty,
-                    mapper,
-                    alias_symbol,
-                    alias_type_arguments,
-                    known_alias_arguments,
-                );
+                return self.instantiate_eligible_type(ty, mapper, alias);
             }
         } else if header
             .flags
             .intersects(TypeFlags::STRUCTURED_OR_INSTANTIABLE)
         {
-            return self.check_instantiation_eligibility(
-                ty,
-                mapper,
-                alias_symbol,
-                alias_type_arguments,
-                known_alias_arguments,
-            );
+            return self.check_instantiation_eligibility(ty, mapper, alias);
         }
         if header.alias.is_none() {
             return Ok(ty);
         }
-        self.check_instantiation_eligibility(
-            ty,
-            mapper,
-            alias_symbol,
-            alias_type_arguments,
-            known_alias_arguments,
-        )
+        self.check_instantiation_eligibility(ty, mapper, alias)
     }
 
     /// Resolve containment in its usual order when the header alone cannot decide.
@@ -2204,9 +2376,7 @@ impl<'a> CheckerState<'a> {
         &mut self,
         ty: TypeId,
         mapper: MapperId,
-        alias_symbol: Option<SymbolId>,
-        alias_type_arguments: Option<&[TypeId]>,
-        known_alias_arguments: Option<tsc_types::TypeListId>,
+        alias: Option<&InstantiationAlias<'_>>,
     ) -> CheckResult<TypeId> {
         // tsgo (checker.go:22494-22500) also instantiates a type whose alias
         // type arguments could contain type variables, so `type Brand<T> =
@@ -2218,13 +2388,29 @@ impl<'a> CheckerState<'a> {
         {
             return Ok(ty);
         }
-        self.instantiate_eligible_type(
+        self.instantiate_eligible_type(ty, mapper, alias)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn aliased_mapper_key(
+        &mut self,
+        ty: TypeId,
+        alias: &InstantiationAlias<'_>,
+    ) -> crate::state::MapperCacheKey {
+        let alias_arguments = alias.symbol.and(alias.arguments).map(|arguments| {
+            if let Some(id) = alias.known_arguments {
+                debug_assert_eq!(self.tables.list(id), arguments);
+                id
+            } else {
+                self.tables.intern_type_list(arguments)
+            }
+        });
+        crate::state::MapperCacheKey {
             ty,
-            mapper,
-            alias_symbol,
-            alias_type_arguments,
-            known_alias_arguments,
-        )
+            alias_symbol: alias.symbol,
+            alias_arguments,
+        }
     }
 
     /// Enter the counted instantiation only after checking the recursion limits.
@@ -2233,56 +2419,62 @@ impl<'a> CheckerState<'a> {
         &mut self,
         ty: TypeId,
         mapper: MapperId,
-        alias_symbol: Option<SymbolId>,
-        alias_type_arguments: Option<&[TypeId]>,
-        known_alias_arguments: Option<tsc_types::TypeListId>,
+        alias: Option<&InstantiationAlias<'_>>,
     ) -> CheckResult<TypeId> {
         if self.instantiation_stack.len() == 100 || self.instantiation_count >= 5_000_000 {
             return self.report_instantiation_limit(ty);
         }
         let index = self.find_active_mapper(mapper);
-        if index.is_none() {
-            self.push_active_mapper(mapper);
-        }
-        let alias_arguments =
-            alias_symbol
-                .and(alias_type_arguments)
-                .map(|arguments| match known_alias_arguments {
-                    Some(id) => {
-                        debug_assert_eq!(self.tables.list(id), arguments);
-                        id
-                    }
-                    None => self.tables.intern_type_list(arguments),
-                });
+        let key = match alias {
+            Some(alias) => self.aliased_mapper_key(ty, alias),
+            None => crate::state::MapperCacheKey {
+                ty,
+                alias_symbol: None,
+                alias_arguments: None,
+            },
+        };
         perf::bump(PerfCounter::MapperCacheLookups);
         // A new scope owns a cleared map. Only recursive visits can find
         // or publish an answer, but both visits intern their alias list above.
-        let cache_entry = if let Some(depth) = index {
-            let key = crate::state::MapperCacheKey {
-                ty,
-                alias_symbol,
-                alias_arguments,
-            };
+        if let Some(depth) = index {
             if let Some(&cached) = self.active_type_mappers_caches[depth].get(&key) {
                 perf::bump(PerfCounter::MapperCacheHits);
                 return Ok(cached);
             }
-            Some((depth, key))
-        } else {
-            None
-        };
+        }
         self.total_instantiation_count += 1;
         self.instantiation_count += 1;
-        self.instantiation_stack.push(ty);
-        let result = self.instantiate_type_worker(ty, mapper, alias_symbol, alias_type_arguments);
-        match (&result, cache_entry) {
-            (_, None) => self.pop_active_mapper(),
-            (Ok(value), Some((active, key))) => {
-                self.active_type_mappers_caches[active].insert(key, *value);
+        // A simple or array mapper reads its sources and targets directly.
+        // No nested check can observe this instantiation's stack entry or a
+        // new mapper scope, nor insert an answer between our lookup and
+        // publication. A recursive instantiation may have done so.
+        if self
+            .tables
+            .flags_of(ty)
+            .intersects(TypeFlags::TYPE_PARAMETER)
+            && MapperStore::is_direct(mapper)
+        {
+            perf::bump(PerfCounter::InstantiateTypeWorkerCalls);
+            let parameter = self.get_non_distributed_type_parameter(ty);
+            self.profile_ops[crate::line_profile::OP_MAPPED] += 1;
+            let value = self.map_with_direct_mapper(parameter, self.mappers.get(mapper));
+            if let Some(active) = index {
+                self.active_type_mappers_caches[active].insert_after_miss(key, value);
             }
-            (Err(_), Some(_)) => {}
+            return Ok(value);
+        }
+        if index.is_none() {
+            self.push_active_mapper(mapper);
+        }
+        self.instantiation_stack.push(ty);
+        let result = self.instantiate_type_worker(ty, mapper, alias);
+        if index.is_none() {
+            self.pop_active_mapper();
         }
         self.instantiation_stack.pop();
+        if let (Ok(value), Some(active)) = (&result, index) {
+            self.active_type_mappers_caches[active].insert(key, *value);
+        }
         result
     }
 
@@ -2397,12 +2589,12 @@ impl<'a> CheckerState<'a> {
     /// tsc-span: _tsc.js:63717-63795
     ///
     /// Index/IndexedAccess/ReverseMapped/Conditional/Substitution are live.
+    #[inline(always)]
     fn instantiate_type_worker(
         &mut self,
         ty: TypeId,
         mapper: MapperId,
-        alias_symbol: Option<SymbolId>,
-        alias_type_arguments: Option<&[TypeId]>,
+        alias: Option<&InstantiationAlias<'_>>,
     ) -> CheckResult<TypeId> {
         perf::bump(PerfCounter::InstantiateTypeWorkerCalls);
         let source = self.tables.type_of(ty);
@@ -2410,6 +2602,10 @@ impl<'a> CheckerState<'a> {
         if flags.intersects(TypeFlags::TYPE_PARAMETER) {
             return self.get_mapped_type(ty, mapper);
         }
+        let (alias_symbol, alias_type_arguments) = match alias {
+            Some(alias) => (alias.symbol, alias.arguments),
+            None => (None, None),
+        };
         if flags.intersects(TypeFlags::OBJECT) {
             let object_flags = source.object_flags;
             if object_flags
@@ -2789,9 +2985,17 @@ impl<'a> CheckerState<'a> {
         perf::bump(PerfCounter::MapperScopePushes);
         let depth = self.active_type_mappers.len();
         if depth == self.active_type_mappers_caches.len() {
-            self.active_type_mappers_caches.push(Default::default());
+            self.grow_active_mapper_caches();
         }
         self.active_type_mappers.push(mapper);
+    }
+
+    /// Only when reaching a new maximum depth. Keep the temporary, which
+    /// includes the inline entry arrays, off the instantiation stack.
+    #[cold]
+    #[inline(never)]
+    fn grow_active_mapper_caches(&mut self) {
+        self.active_type_mappers_caches.push(Default::default());
     }
 
     /// tsc-port: popActiveMapper @6.0.3

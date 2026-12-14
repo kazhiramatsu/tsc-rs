@@ -239,6 +239,43 @@ fn paged_table_interleaves_regions_without_aliasing() {
 }
 
 #[test]
+fn repeated_symbol_type_reads_observe_writes_and_page_release() {
+    let mut links = LinksTables::default();
+    let a = SymbolId::new(5);
+    let b = SymbolId::new(5 + RecentSymbolTypes::SLOTS as u32);
+    let first = TypeId::new(6);
+    let next = TypeId::new(7);
+    let read = |links: &mut LinksTables, symbol, expected| {
+        assert_eq!(
+            links.lookup_symbol_type(symbol),
+            SymbolTypeLookup::Common(expected)
+        );
+        assert_eq!(
+            links.lookup_symbol_type(symbol),
+            SymbolTypeLookup::Common(expected)
+        );
+    };
+    let slot = RecentSymbolTypes::slot(a);
+    assert_eq!(RecentSymbolTypes::slot(b), slot);
+    links.set_fresh_symbol_type(a, LinkSlot::Resolved(first));
+    assert_eq!(links.recent_symbol_types.0[slot], Some((a, first)));
+    links.set_fresh_symbol_type(b, LinkSlot::Resolved(next));
+    assert_eq!(links.recent_symbol_types.0[slot], Some((b, next)));
+    read(&mut links, a, Some(first));
+    read(&mut links, b, Some(next));
+    read(&mut links, a, Some(first));
+    links.overwrite_symbol_type_for_binding_element(0, a, next);
+    assert_eq!(links.recent_symbol_types.0[slot], Some((a, next)));
+    read(&mut links, a, Some(next));
+    links.set_symbol_type_contextual(0, a, LinkSlot::Vacant);
+    assert_eq!(links.recent_symbol_types.0[slot], None);
+    read(&mut links, a, None);
+    read(&mut links, b, Some(next));
+    links.release_paged_record_buffers();
+    read(&mut links, b, None);
+}
+
+#[test]
 fn symbol_type_lookup_distinguishes_dense_far_and_transient_ids() {
     let mut links = LinksTables::default();
     let far_start = (DENSE_PAGES * PAGE_IDS) as u32;
@@ -396,7 +433,8 @@ fn outer_parameters_keep_empty_lists_and_overwrites_across_collisions() {
     links.set_node_outer_type_parameters(b, list);
     assert_eq!(links.node_outer_type_parameters(a), Some(empty));
     assert_eq!(
-        links.node_cold.outer_type_parameters.slots[5],
+        links.node_cold.outer_type_parameters.slots
+            [a.position() as usize % OuterTypeParameters::SLOTS],
         Some((a, empty))
     );
     assert_eq!(links.node_outer_type_parameters(b), Some(list));
@@ -404,6 +442,29 @@ fn outer_parameters_keep_empty_lists_and_overwrites_across_collisions() {
     assert_eq!(links.node_outer_type_parameters(b), Some(empty));
     assert_eq!(links.node_outer_type_parameters(a), Some(empty));
     assert_eq!(links.node_outer_type_parameters(b), Some(empty));
+}
+
+#[test]
+fn apparent_type_slots_follow_reentrant_writes_and_collisions() {
+    let mut links = LinksTables::default();
+    let first = TypeId::new(14);
+    let second = TypeId::new(14 + RecentApparentTypes::SLOTS as u32);
+    let high = TypeId::new(u32::MAX - 1);
+    assert_eq!(links.mapped_apparent_type(first), None);
+    assert_eq!(links.intersection_apparent_type(first), None);
+    links.set_mapped_apparent_type(first, second);
+    links.set_intersection_apparent_type(first, first);
+    assert_eq!(links.intersection_apparent_type(first), Some(first));
+    links.set_intersection_apparent_type(first, high);
+    assert_eq!(links.intersection_apparent_type(first), Some(high));
+    links.set_mapped_apparent_type(second, high);
+    links.set_intersection_apparent_type(second, second);
+    for _ in 0..2 {
+        assert_eq!(links.mapped_apparent_type(first), Some(second));
+        assert_eq!(links.intersection_apparent_type(first), Some(high));
+        assert_eq!(links.mapped_apparent_type(second), Some(high));
+        assert_eq!(links.intersection_apparent_type(second), Some(second));
+    }
 }
 
 #[test]
@@ -757,9 +818,11 @@ fn dense_links_grow_to_a_far_write_with_unset_records_between() {
     let mut links = LinksTables::default();
     let far = TypeId::new(40);
     links.set_fresh_type_members(far, LinkSlot::Vacant);
-    assert_eq!(links.ty.records.len(), 41);
+    assert_eq!(links.ty.records.len(), 42);
+    assert_eq!(links.ty.memory_usage().0, 41);
     links.set_type_members(0, TypeId::new(3), LinkSlot::Vacant);
-    assert_eq!(links.ty.records.len(), 41);
+    assert_eq!(links.ty.records.len(), 42);
+    assert_eq!(links.ty.memory_usage().0, 41);
     let symbol = SymbolId::new(tsc_types::TRANSIENT_SYMBOL_BIT | 30);
     links.set_symbol_check_flags(0, symbol, tsc_types::CheckFlags::INSTANTIATED);
     assert_eq!(links.transient_symbols.len(), 31);
@@ -1007,4 +1070,57 @@ fn the_fields_view_and_the_symbol_reader_answer_every_entry_as_the_record() {
         links.node_symbol(symbol_only).resolved(),
         Some(SymbolId::new(7))
     );
+}
+
+#[test]
+fn conditional_instantiations_keep_every_key_dimension_and_replace_seeds() {
+    use tsc_types::{InstantiationKey, TypeListId};
+    let mut links = LinksTables::default();
+    let plain = InstantiationKey::plain(TypeListId::new(0));
+    let alias = InstantiationKey {
+        alias_symbol: Some(SymbolId::new(0)),
+        ..plain
+    };
+    let alias_args = Some(TypeListId::new(0));
+    let keys = [
+        plain,
+        InstantiationKey::plain(TypeListId::new(u32::MAX - 1)),
+        InstantiationKey {
+            single_signature: true,
+            ..plain
+        },
+        alias,
+        InstantiationKey {
+            alias_arguments: alias_args,
+            ..alias
+        },
+        InstantiationKey {
+            alias_arguments: alias_args,
+            ..plain
+        },
+    ];
+    let mut inserted = Vec::new();
+    for raw in [0, 1, (1 << 31) - 1, 1 << 31, u32::MAX - 1] {
+        let root = ConditionalRootId::new(raw);
+        for key in keys {
+            assert_eq!(links.conditional_instantiation(root, false, key), None);
+            links.set_fresh_conditional_instantiation(root, key, TypeId::new(70));
+            assert_eq!(links.conditional_instantiation(root, true, key), None);
+            assert_eq!(
+                links.conditional_instantiation(root, false, key),
+                Some(TypeId::new(70))
+            );
+            for face in [true, false] {
+                let result = TypeId::new(inserted.len() as u32);
+                links.set_conditional_instantiation(0, root, face, key, result);
+                inserted.push((root, face, key, result));
+            }
+        }
+    }
+    for (root, face, key, result) in inserted {
+        assert_eq!(
+            links.conditional_instantiation(root, face, key),
+            Some(result)
+        );
+    }
 }

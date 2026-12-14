@@ -604,3 +604,137 @@ fn a_bound_file_keeps_only_the_locals_tables_with_entries() {
     assert!(flags.iter().all(|&flags| flags & HAS_LOCALS != 0));
     assert!(empty.iter().all(|&scope| published_has_locals(scope)));
 }
+
+#[test]
+fn compact_node_symbols_preserve_each_alignment_and_occupancy() {
+    for base in 0..32 {
+        for len in [0usize, 1, 2, 15, 31, 32, 33, 61, 63, 64, 65, 97] {
+            for stride in [0, 1, 3, 19] {
+                let mut map = NodeSymbolMap {
+                    base,
+                    slots: vec![NodeSlot::default(); len],
+                    words: StoreVec::new(),
+                };
+                for i in 0..len {
+                    let node = NodeId::new(base + i as u32);
+                    let symbol = SymbolId::new(1000 + i as u32);
+                    map.insert(node, symbol);
+                    if stride == 0 || i % stride != 0 {
+                        assert_eq!(map.remove(&node), Some(symbol));
+                    }
+                }
+                let bound = map.clone().pack();
+                assert_eq!(bound, map);
+                assert_eq!(bound.slots.records().len(), map.iter().count());
+                for i in 0..=len {
+                    let node = NodeId::new(base + i as u32);
+                    assert_eq!(bound.get(&node), map.get(&node));
+                }
+                if base > 0 {
+                    assert_eq!(bound.get(&NodeId::new(base - 1)), None);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_complete_groups_are_published_across_file_boundaries() {
+    let domain = IdentityDomain::new();
+    let lease = domain.lease(IdentitySpace::Node, 256).unwrap();
+    let _claim = lease.claim().unwrap();
+    let base = lease.range().start().next_multiple_of(32);
+    let make = |start: u32, end: u32, skip: u32| {
+        let first = base + start;
+        let count = end - start;
+        let mut scratch = NodeSymbolMap {
+            base: first,
+            slots: vec![NodeSlot::default(); count as usize],
+            words: StoreVec::claim_complete_groups(first, count, SymbolWord::WIDTH),
+        };
+        for i in start..end {
+            if !i.is_multiple_of(skip) {
+                scratch.insert(NodeId::new(base + i), SymbolId::new(60 + i));
+            }
+        }
+        scratch.pack()
+    };
+    let check = |map: &BoundNodeSymbols, skip: u32| {
+        for i in map.base..map.end {
+            let node = NodeId::new(i);
+            let offset = i - base;
+            let expected = (!offset.is_multiple_of(skip)).then(|| SymbolId::new(60 + offset));
+            assert_eq!(map.get(&node).copied(), expected);
+            let shared = i / 32 < map.base.div_ceil(32) || i / 32 >= map.end / 32;
+            let result = published_node_symbol(node);
+            assert_eq!(result.is_err(), shared);
+            if let Ok(value) = result {
+                assert_eq!(value, expected);
+            }
+        }
+    };
+    let left = make(1, 83, 3);
+    let tiny = make(83, 87, 4);
+    let right = make(87, 218, 2);
+    check(&left, 3);
+    check(&tiny, 4);
+    check(&right, 2);
+    let snapshot = left.clone();
+    drop(left);
+    let replacement = make(1, 83, 1);
+    check(&replacement, 1);
+    check(&tiny, 4);
+    check(&right, 2);
+    assert_eq!(
+        snapshot.get(&NodeId::new(base + 32)),
+        Some(&SymbolId::new(92))
+    );
+    assert_eq!(replacement.get(&NodeId::new(base + 32)), None);
+}
+
+#[test]
+fn frozen_declaration_assignments_only_carry_final_symbol_ids() {
+    let domain = IdentityDomain::new();
+    let text = "export let a = 0; const { b } = { b: 1 }; a = b; for (const k in {}) {}";
+    let mut source = parse_in_domain("/owned.ts", text, &domain);
+    let data = Binder::bind_in_identity_domain(&mut source, &domain)
+        .unwrap()
+        .into_bind_data();
+    let mut count = 0;
+    for flow in data.flow.nodes() {
+        if flow.is_declaration_assignment() {
+            let expected = data.node_symbol[&flow.payload_node().unwrap()];
+            assert_eq!(flow.declaration_symbol(), Some(expected));
+            count += 1;
+        } else {
+            assert_eq!(flow.declaration_symbol(), None);
+        }
+    }
+    assert_eq!(count, 2);
+
+    let mut pending = parse_in_domain("/pending.ts", text, &domain);
+    let mut overflow = Binder::bind_local(&mut pending).into_bind_data();
+    assert!(!overflow.identity_owned_by(&domain));
+    assert!(overflow
+        .flow
+        .nodes()
+        .iter()
+        .all(|node| node.declaration_symbol().is_none()));
+    overflow
+        .relocate_into_identity_domain(&pending, &domain)
+        .unwrap();
+    assert!(overflow.identity_owned_by(&domain));
+    let mut moved = 0;
+    for flow in overflow
+        .flow
+        .nodes()
+        .iter()
+        .filter(|node| node.is_declaration_assignment())
+    {
+        let id = overflow.node_symbol[&flow.payload_node().unwrap()];
+        assert!(overflow.symbols.contains(id));
+        assert_eq!(flow.declaration_symbol(), None);
+        moved += 1;
+    }
+    assert_eq!(moved, count);
+}

@@ -27,13 +27,16 @@ use tsc_binder::NameKey;
 impl<'a> CheckerState<'a> {
     /// tsgo checker.getCombinedNodeFlagsCached (checker.go:19104).
     pub(crate) fn get_combined_node_flags_cached(&self, node: NodeId) -> NodeFlags {
-        if let Some((last_node, flags)) = self.combined_node_flags_cache.get() {
-            if last_node == node {
+        let slot = &self.combined_node_flags_cache
+            [node.position() as usize % self.combined_node_flags_cache.len()];
+        if let Some((saved, flags)) = slot.get() {
+            if saved == node {
+                debug_assert_eq!(flags, node_util::get_combined_node_flags(&Published, node));
                 return flags;
             }
         }
         let flags = node_util::get_combined_node_flags(&Published, node);
-        self.combined_node_flags_cache.set(Some((node, flags)));
+        slot.set(Some((node, flags)));
         flags
     }
 
@@ -1523,15 +1526,12 @@ impl<'a> CheckerState<'a> {
         // never the host's deprecated flag: a function with overloads is
         // deprecated to completions only when every declaration is, so one
         // `@deprecated` overload leaves it live (SvelteKit's `error`).
-        if self.kind_of(declaration) == SyntaxKind::Identifier
-            && self
-                .parent_of(declaration)
-                .is_some_and(|parent| self.kind_of(parent) == SyntaxKind::JSDocOverloadTag)
-        {
-            return false;
-        }
         self.get_combined_node_flags_cached(declaration)
             .intersects(NodeFlags::DEPRECATED)
+            && !(self.kind_of(declaration) == SyntaxKind::Identifier
+                && self
+                    .parent_of(declaration)
+                    .is_some_and(|parent| self.kind_of(parent) == SyntaxKind::JSDocOverloadTag))
     }
 
     /// tsc-port: isDeprecatedSymbol @6.0.3
@@ -1543,13 +1543,24 @@ impl<'a> CheckerState<'a> {
     /// neither it nor the tree changes after bind: the ones last found not
     /// deprecated are kept (`not_deprecated_front`), and a kept symbol
     /// answers without its declaration being read again.
+    #[inline]
     pub(crate) fn is_deprecated_symbol(&self, symbol: SymbolId) -> bool {
         let raw = symbol.index();
-        let persistent = raw & tsc_types::TRANSIENT_SYMBOL_BIT == 0;
-        let slot = &self.not_deprecated_front[Self::not_deprecated_slot(raw)];
-        if persistent && slot.get() == raw + 1 {
+        if raw & tsc_types::TRANSIENT_SYMBOL_BIT != 0 {
+            return self.check_symbol_deprecation(symbol, None);
+        }
+        let slot = &self.not_deprecated_front[Self::symbol_front_slot(raw)];
+        if slot.get() == symbol.position() {
             return false;
         }
+        self.check_symbol_deprecation(symbol, Some(slot))
+    }
+
+    fn check_symbol_deprecation(
+        &self,
+        symbol: SymbolId,
+        persistent_slot: Option<&std::cell::Cell<u32>>,
+    ) -> bool {
         // tsgo checker.go:14326 reads the supplied symbol directly.
         let record = self.binder.symbol(symbol);
         let declarations = record.declarations();
@@ -1587,19 +1598,19 @@ impl<'a> CheckerState<'a> {
                             .all(|&declaration| self.is_deprecated_declaration(declaration))
             }
         };
-        if persistent && !deprecated && declarations.len() <= 1 {
-            slot.set(raw + 1);
+        if !deprecated && declarations.len() <= 1 {
+            if let Some(slot) = persistent_slot {
+                slot.set(symbol.position());
+            }
         }
         deprecated
     }
 
-    /// The slot of a symbol in `not_deprecated_front` (one page of slots).
+    /// The slot of a persistent symbol in each of the recent sets.
     #[inline]
-    pub(crate) fn not_deprecated_slot(raw: u32) -> usize {
-        (raw.wrapping_mul(0x9E37_79B1) >> (32 - Self::NOT_DEPRECATED_BITS)) as usize
+    pub(crate) fn symbol_front_slot(raw: u32) -> usize {
+        (raw.wrapping_mul(0x9E37_79B1) >> (32 - crate::state::SYMBOL_FRONT_SIZE.ilog2())) as usize
     }
-
-    pub(crate) const NOT_DEPRECATED_BITS: u32 = 12;
 
     /// tsgo `ast.GetJSDocDeprecatedTag`: the `@deprecated` tag of a
     /// declaration's own JSDoc (a variable's sits on its statement, so it
@@ -2942,7 +2953,8 @@ impl<'a> CheckerState<'a> {
         node_for_check_write_only: Option<NodeId>,
         is_self_type_access: bool,
     ) {
-        let flags = self.binder.symbol(prop).flags;
+        let record = self.binder.symbol(prop);
+        let flags = record.flags;
         if !flags.intersects(SymbolFlags::CLASS_MEMBER) {
             return;
         }
@@ -2953,11 +2965,11 @@ impl<'a> CheckerState<'a> {
         // are kept (`not_private_front`).
         let raw = prop.index();
         let persistent = raw & tsc_types::TRANSIENT_SYMBOL_BIT == 0;
-        let slot = Self::not_deprecated_slot(raw);
+        let slot = Self::symbol_front_slot(raw);
         if persistent && self.not_private_front[slot].get() == raw + 1 {
             return;
         }
-        let Some(value_declaration) = self.binder.symbol(prop).value_declaration else {
+        let Some(value_declaration) = record.value_declaration else {
             return;
         };
         let has_private_modifier = self

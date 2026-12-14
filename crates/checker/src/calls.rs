@@ -6661,6 +6661,7 @@ impl<'a> CheckerState<'a> {
     /// worker (the "SILENT None stub" era ended there; the stale
     /// header outlived it — m4-review F8), and resolved modules
     /// produce real Promise-wrapped module types.
+    #[inline(never)]
     pub(crate) fn check_import_call_expression(&mut self, node: NodeId) -> CheckResult<TypeId> {
         self.check_grammar_import_call_expression(node);
         let Some(data) = self.record_of(node).as_call_expression() else {
@@ -7047,6 +7048,7 @@ impl<'a> CheckerState<'a> {
     /// lapsed when 6.6a/c made getEffectsSignature and
     /// getTypePredicateOfSignature real).
     /// JS arms (require, expando) are JS-file-gated.
+    #[inline(never)]
     pub(crate) fn check_call_expression(
         &mut self,
         node: NodeId,

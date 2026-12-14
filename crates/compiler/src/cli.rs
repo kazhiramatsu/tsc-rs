@@ -2544,7 +2544,16 @@ fn format_plain_diagnostics(
     let indices = sort_and_dedupe_diagnostic_indices_with_context(diagnostics, host);
     let mut output = JsString::new();
     for index in indices {
-        let diagnostic = &source_texts.resolve(&diagnostics[index]);
+        // Mapping can rewrite the name, ranges and message chain. With
+        // no mapped files we can render the original occurrence directly.
+        let diagnostic = &diagnostics[index];
+        let resolved;
+        let diagnostic = if source_texts.content_mapped.is_empty() {
+            diagnostic
+        } else {
+            resolved = source_texts.resolve(diagnostic);
+            &resolved
+        };
         if let Some(rendered) = diagnostic.file_name.as_ref().map(JsString::as_js) {
             let (text_file_name, file_name) = tsc_diagnostics::split_rendered_file_name(rendered);
             let snapshot = source_texts
@@ -2559,7 +2568,6 @@ fn format_plain_diagnostics(
                 .ok_or_else(|| {
                     format!("diagnostic source text is unavailable for {file_name:?}")
                 })?;
-            let text = snapshot.text();
             let position = diagnostic
                 .start
                 .ok_or_else(|| format!("diagnostic start is unavailable for {file_name:?}"))?;
@@ -2567,11 +2575,10 @@ fn format_plain_diagnostics(
             // UTF-16 text length rather than to that line-start sentinel so
             // located config diagnostics near the end of the line retain
             // their column.
-            let text_length = text.encode_utf16().count() as u32;
-            let position = position.min(text_length);
-            let location = snapshot
-                .positions()
-                .line_and_character_utf16(position)
+            // The index already measures this snapshot in UTF-16 units.
+            let positions = snapshot.positions();
+            let location = positions
+                .line_and_character_utf16(position.min(positions.utf16_len()))
                 .expect("clamped diagnostic position has a source line");
             output
                 .push_js(relative_file_name(file_name, current_directory, case_sensitive).as_js());

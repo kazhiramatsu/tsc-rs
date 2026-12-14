@@ -406,6 +406,51 @@ impl<'a> CheckerState<'a> {
         }
     }
 
+    // The outer parameter list is immutable. Keep one or two ids on this
+    // frame across recursive mapping and only borrow a scratch vector for
+    // longer lists. The callers supply their own mapper operation and both
+    // apply it from left to right, including on the tail-recursive path.
+    fn with_mapped_conditional_parameters<R>(
+        &mut self,
+        root: ConditionalRootId,
+        mut map: impl FnMut(&mut Self, TypeId) -> CheckResult<TypeId>,
+        use_arguments: impl FnOnce(&mut Self, &[TypeId]) -> CheckResult<R>,
+    ) -> CheckResult<R> {
+        let parameters = self
+            .tables
+            .conditional_root(root)
+            .outer_type_parameters
+            .as_deref()
+            .expect("checked by caller");
+        match *parameters {
+            [] => use_arguments(self, &[]),
+            [a] => {
+                let mapped = map(self, a)?;
+                use_arguments(self, &[mapped])
+            }
+            [a, b] => {
+                let mapped = [map(self, a)?, map(self, b)?];
+                use_arguments(self, &mapped)
+            }
+            _ => {
+                let count = parameters.len();
+                self.with_instantiation_type_list(|state, result| {
+                    result.reserve(count);
+                    for i in 0..count {
+                        let parameter = state
+                            .tables
+                            .conditional_root(root)
+                            .outer_type_parameters
+                            .as_deref()
+                            .expect("parameters counted above")[i];
+                        result.push(map(state, parameter)?);
+                    }
+                    use_arguments(state, result)
+                })
+            }
+        }
+    }
+
     fn conditional_tail_recurse(
         &mut self,
         new_type: TypeId,
@@ -421,49 +466,34 @@ impl<'a> CheckerState<'a> {
         let new_root = self.tables.conditional_root(data.root);
         let (root_check_type, root_is_distributive) =
             (new_root.check_type, new_root.is_distributive);
-        let Some(parameter_count) = new_root.outer_type_parameters.as_deref().map(<[_]>::len)
-        else {
+        if new_root.outer_type_parameters.is_none() {
             return Ok(None);
-        };
+        }
         let type_parameter_mapper = self.combine_type_mappers(data.mapper, new_mapper);
-        self.with_instantiation_type_list(|state, type_arguments| {
-            type_arguments.reserve(parameter_count);
-            for i in 0..parameter_count {
-                let parameter = state
-                    .tables
-                    .conditional_root(data.root)
-                    .outer_type_parameters
-                    .as_deref()
-                    .expect("parameters counted above")[i];
-                type_arguments.push(state.get_mapped_type(parameter, type_parameter_mapper)?);
-            }
-            let new_root_mapper = state.create_type_mapper_from_stored_sources(
-                |tables| {
-                    tables
-                        .conditional_root(data.root)
-                        .outer_type_parameters
-                        .as_deref()
-                        .expect("parameters counted above")
-                },
-                type_arguments,
-            );
-            let new_check_type = if root_is_distributive {
-                Some(state.get_mapped_type(root_check_type, new_root_mapper)?)
-            } else {
-                None
-            };
-            if new_check_type.is_none()
-                || new_check_type == Some(root_check_type)
-                || !state
-                    .tables
-                    .flags_of(new_check_type.expect("checked above"))
-                    .intersects(TypeFlags::UNION | TypeFlags::NEVER)
-            {
-                Ok(Some((data.root, new_root_mapper)))
-            } else {
-                Ok(None)
-            }
-        })
+        self.with_mapped_conditional_parameters(
+            data.root,
+            |state, parameter| state.get_mapped_type(parameter, type_parameter_mapper),
+            |state, type_arguments| {
+                let new_root_mapper =
+                    state.create_conditional_mapper(data.root, type_arguments, None);
+                let new_check_type = if root_is_distributive {
+                    Some(state.get_mapped_type(root_check_type, new_root_mapper)?)
+                } else {
+                    None
+                };
+                if new_check_type.is_none()
+                    || new_check_type == Some(root_check_type)
+                    || !state
+                        .tables
+                        .flags_of(new_check_type.expect("checked above"))
+                        .intersects(TypeFlags::UNION | TypeFlags::NEVER)
+                {
+                    Ok(Some((data.root, new_root_mapper)))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
     }
 
     /// tsc-port: isDistributionDependent @6.0.3
@@ -512,97 +542,82 @@ impl<'a> CheckerState<'a> {
         let data = *self.tables.conditional_data(data);
         let root = self.tables.conditional_root(data.root);
         let (root_check_type, root_is_distributive) = (root.check_type, root.is_distributive);
-        let Some(parameter_count) = root.outer_type_parameters.as_deref().map(<[_]>::len) else {
+        if root.outer_type_parameters.is_none() {
             return Ok(ty);
-        };
-        self.with_instantiation_type_list(|state, type_arguments| {
-            type_arguments.reserve(parameter_count);
-            for i in 0..parameter_count {
-                let parameter = state
-                    .tables
-                    .conditional_root(data.root)
-                    .outer_type_parameters
-                    .as_deref()
-                    .expect("parameters counted above")[i];
-                type_arguments.push(state.map_conditional_parameter(
-                    parameter,
-                    first_mapper,
-                    mapper,
-                )?);
-            }
-            // tsc's "C" prefix, getTypeListId and getAliasId as one value.
-            let key = state.tables.instantiation_key(
-                type_arguments,
-                alias_symbol,
-                alias_type_arguments,
-                false,
-            );
-            if let Some(cached) =
-                state
-                    .links
-                    .conditional_instantiation(data.root, for_constraint, key)
-            {
-                return Ok(cached);
-            }
+        }
+        self.with_mapped_conditional_parameters(
+            data.root,
+            |state, parameter| state.map_conditional_parameter(parameter, first_mapper, mapper),
+            |state, type_arguments| {
+                // tsc's "C" prefix, getTypeListId and getAliasId as one value.
+                let key = state.tables.instantiation_key(
+                    type_arguments,
+                    alias_symbol,
+                    alias_type_arguments,
+                    false,
+                );
+                if let Some(cached) =
+                    state
+                        .links
+                        .conditional_instantiation(data.root, for_constraint, key)
+                {
+                    return Ok(cached);
+                }
 
-            let new_mapper = state.create_type_mapper_from_stored_sources(
-                |tables| {
-                    tables
-                        .conditional_root(data.root)
-                        .outer_type_parameters
-                        .as_deref()
-                        .expect("parameters counted above")
-                },
-                type_arguments,
-            );
-            let distribution_type = if root_is_distributive {
-                let mapped = state.get_mapped_type(root_check_type, new_mapper)?;
-                Some(state.get_reduced_type(mapped)?)
-            } else {
-                None
-            };
-            let result = if let Some(distribution_type) =
-                distribution_type.filter(|&distribution| {
-                    distribution != root_check_type
-                        && state
-                            .tables
-                            .flags_of(distribution)
-                            .intersects(TypeFlags::UNION | TypeFlags::NEVER)
-                }) {
-                state.map_type_with_alias(
-                    distribution_type,
-                    &mut |state, member| {
-                        let member_mapper =
-                            state.prepend_type_mapping(root_check_type, member, Some(new_mapper));
-                        state.get_conditional_type(
-                            data.root,
-                            Some(member_mapper),
-                            for_constraint,
-                            None,
-                            None,
-                        )
-                    },
-                    alias_symbol,
-                    alias_type_arguments,
-                )?
-            } else {
-                state.get_conditional_type(
+                let new_mapper =
+                    state.create_conditional_mapper(data.root, type_arguments, Some(key.arguments));
+                let distribution_type = if root_is_distributive {
+                    let mapped = state.get_mapped_type(root_check_type, new_mapper)?;
+                    Some(state.get_reduced_type(mapped)?)
+                } else {
+                    None
+                };
+                let result = if let Some(distribution_type) =
+                    distribution_type.filter(|&distribution| {
+                        distribution != root_check_type
+                            && state
+                                .tables
+                                .flags_of(distribution)
+                                .intersects(TypeFlags::UNION | TypeFlags::NEVER)
+                    }) {
+                    state.map_type_with_alias(
+                        distribution_type,
+                        &mut |state, member| {
+                            let member_mapper = state.prepend_type_mapping(
+                                root_check_type,
+                                member,
+                                Some(new_mapper),
+                            );
+                            state.get_conditional_type(
+                                data.root,
+                                Some(member_mapper),
+                                for_constraint,
+                                None,
+                                None,
+                            )
+                        },
+                        alias_symbol,
+                        alias_type_arguments,
+                    )?
+                } else {
+                    state.get_conditional_type(
+                        data.root,
+                        Some(new_mapper),
+                        for_constraint,
+                        alias_symbol,
+                        alias_type_arguments,
+                    )?
+                };
+                state.links.set_conditional_instantiation(
+                    state.speculation_depth,
                     data.root,
-                    Some(new_mapper),
                     for_constraint,
-                    alias_symbol,
-                    alias_type_arguments,
-                )?
-            };
-            state.links.set_conditional_instantiation(
-                state.speculation_depth,
-                data.root,
-                for_constraint,
-                key,
-                result,
-            );
-            Ok(result)
-        })
+                    key,
+                    result,
+                );
+                Ok(result)
+            },
+        )
     }
 
     /// tsc-port: getDefaultConstraintOfConditionalType @6.0.3
@@ -801,7 +816,8 @@ impl<'a> CheckerState<'a> {
     /// front of their links (see [`ConditionalBranchSlot`]).
     #[inline]
     fn cached_conditional_branches(&self, ty: TypeId) -> ConditionalBranchSlot {
-        let slot = self.conditional_branches[ty.index() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
+        let slot =
+            self.conditional_branches[ty.position() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
         if slot.ty == Some(ty) {
             slot
         } else {
@@ -816,7 +832,7 @@ impl<'a> CheckerState<'a> {
         false_type: Option<TypeId>,
     ) {
         let slot =
-            &mut self.conditional_branches[ty.index() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
+            &mut self.conditional_branches[ty.position() as usize & (CONDITIONAL_BRANCH_SLOTS - 1)];
         if slot.ty != Some(ty) {
             *slot = ConditionalBranchSlot {
                 ty: Some(ty),

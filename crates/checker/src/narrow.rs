@@ -22,7 +22,45 @@ use crate::state::{CheckResult, CheckerState, SignatureId};
 use tsc_binder::NameKey;
 use tsc_types::perf::{self, PerfCounter};
 
+pub(crate) const EFFECT_SLOTS: usize = 256;
+pub(crate) type RecentEffects = [Option<(NodeId, Option<SignatureId>)>; EFFECT_SLOTS];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NarrowingKind {
+    Presence,
+    ByKind(SyntaxKind),
+}
+
+pub(crate) const NARROWING_SLOTS: usize = 128;
+pub(crate) type NarrowingKinds = [Option<(NodeId, NarrowingKind)>; NARROWING_SLOTS];
+
 impl<'a> CheckerState<'a> {
+    /// Flow walks inspect the same condition for many different references.
+    /// Only its syntax determines which narrower to call. Run that narrower
+    /// afresh for every reference, type and branch.
+    #[inline]
+    fn narrowing_kind(&mut self, expr: NodeId) -> NarrowingKind {
+        let index = expr.position() as usize % NARROWING_SLOTS;
+        if let Some((key, kind)) = self.narrowing_kinds[index] {
+            if key == expr {
+                debug_assert_eq!(kind, self.classify_narrowing(expr));
+                return kind;
+            }
+        }
+        let kind = self.classify_narrowing(expr);
+        self.narrowing_kinds[index] = Some((expr, kind));
+        kind
+    }
+
+    #[inline(never)]
+    fn classify_narrowing(&self, expr: NodeId) -> NarrowingKind {
+        if self.is_optionality_operand(expr) {
+            NarrowingKind::Presence
+        } else {
+            NarrowingKind::ByKind(self.kind_of(expr))
+        }
+    }
+
     /// The receiver at the start of an optional chain and the left operand
     /// of a nullish operator are tested for presence.
     #[inline]
@@ -70,10 +108,10 @@ impl<'a> CheckerState<'a> {
         expr: NodeId,
         assume_true: bool,
     ) -> CheckResult<TypeId> {
-        if self.is_optionality_operand(expr) {
+        let NarrowingKind::ByKind(kind) = self.narrowing_kind(expr) else {
             return self.narrow_type_by_optionality(query, ty, expr, assume_true);
-        }
-        match self.kind_of(expr) {
+        };
+        match kind {
             SyntaxKind::Identifier => {
                 let matching = self.is_matching_query_reference(query, expr)?;
                 if !matching && self.inline_level >= 5 {
@@ -1603,6 +1641,8 @@ impl<'a> CheckerState<'a> {
                                     } else {
                                         state.tables.intrinsics.never
                                     }
+                                } else if state.unequal_value_literals(t, c) {
+                                    state.tables.intrinsics.never
                                 } else if state.is_type_strict_subtype_of(t, c)? {
                                     t
                                 } else if state.is_type_strict_subtype_of(c, t)? {
@@ -2870,19 +2910,41 @@ impl<'a> CheckerState<'a> {
     /// 2534/2366-family FP once the dead-code gates are gone, and an
     /// Err also keeps both reachability caches unwritten (the memo
     /// outlives the walk; an unflagged undecided verdict must not).
+    #[inline]
     pub(crate) fn get_effects_signature(
         &mut self,
         node: NodeId,
     ) -> CheckResult<Option<SignatureId>> {
-        if self
-            .links
+        let index = node.position() as usize % EFFECT_SLOTS;
+        if let Some((key, signature)) = self.recent_effects[index] {
+            if key == node {
+                debug_assert_eq!(signature.is_none(), self.has_no_effects_signature(node));
+                debug_assert_eq!(signature, self.effects_signature_cache.get(&node).copied());
+                return Ok(signature);
+            }
+        }
+        let signature = if self.has_no_effects_signature(node) {
+            debug_assert!(!self.effects_signature_cache.contains_key(&node));
+            None
+        } else {
+            self.get_possible_effects_signature(node)?
+        };
+        self.recent_effects[index] = Some((node, signature));
+        Ok(signature)
+    }
+
+    #[inline]
+    fn has_no_effects_signature(&self, node: NodeId) -> bool {
+        self.links
             .node_fields(node)
             .check_flags()
             .intersects(tsc_types::NodeCheckFlags::NO_EFFECTS_SIGNATURE)
-        {
-            debug_assert!(!self.effects_signature_cache.contains_key(&node));
-            return Ok(None);
-        }
+    }
+
+    // Repeated negative probes on the flow and reachability walks have
+    // already returned from the node's check flags.
+    #[inline(never)]
+    fn get_possible_effects_signature(&mut self, node: NodeId) -> CheckResult<Option<SignatureId>> {
         if let Some(&cached) = self.effects_signature_cache.get(&node) {
             return Ok(Some(cached));
         }

@@ -46,7 +46,22 @@ fn last_assignment_positions(text: &str, exhaustive: bool) -> Vec<(u32, Option<i
         if exhaustive {
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
-                if state.mark_assignment_at(node).unwrap() {
+                // Classify each step independently of the optimized table.
+                let descend = match state.kind_of(node) {
+                    SyntaxKind::Identifier => {
+                        state.mark_identifier_assignment(node).unwrap();
+                        false
+                    }
+                    SyntaxKind::ExportSpecifier => {
+                        state.mark_export_specifier_assignment(node).unwrap();
+                        false
+                    }
+                    SyntaxKind::InterfaceDeclaration
+                    | SyntaxKind::TypeAliasDeclaration
+                    | SyntaxKind::EnumDeclaration => false,
+                    kind => !state.is_type_node_kind(kind),
+                };
+                if descend {
                     let first = stack.len();
                     tsc_syntax::for_each_child(&Published, Published.node(node), |child| {
                         stack.push(child);
@@ -166,12 +181,12 @@ fn the_assignment_walk_visits_identifiers_below_target_holders_and_every_node_it
         };
         kinds += 1;
         assert_eq!(
-            super::holds_assignment_targets(kind),
+            super::ASSIGNMENT_STEPS[kind as usize] == super::AssignmentStep::Holder,
             holders.contains(&kind),
             "{kind:?}"
         );
         for below in [false, true] {
-            let visits = super::assignment_walk_visits(kind, below);
+            let visits = super::assignment_walk_visits(kind, || below);
             let expected = if value <= SyntaxKind::LastToken.value() {
                 kind == SyntaxKind::Identifier && below
             } else {
@@ -189,11 +204,11 @@ fn the_assignment_walk_visits_identifiers_below_target_holders_and_every_node_it
     // A type keyword is a token and a type node: not visited either way.
     assert!(!super::assignment_walk_visits(
         SyntaxKind::StringKeyword,
-        true
+        || true
     ));
     assert!(super::assignment_walk_visits(
         SyntaxKind::ExportSpecifier,
-        false
+        || false
     ));
 }
 
@@ -213,10 +228,11 @@ fn the_evolving_array_test_knows_length_push_and_unshift_by_name_identity() {
         (x).length;\n\
         x[0] = 1;\n\
         x[\"key\"] = 1;\n\
+        (0, x)[1] = 2;\n\
         x;\n";
     let expected = [
         false, // the declaration's own name
-        true, true, true, false, false, false, true, true, false, false,
+        true, true, true, false, false, false, true, true, false, true, false,
     ];
     with_program_state(&[("a.ts", text)], &CompilerOptions::default(), |state| {
         // The nodes of the tree only: the parser's look-ahead at `(x)` leaves
@@ -240,10 +256,27 @@ fn the_evolving_array_test_knows_length_push_and_unshift_by_name_identity() {
             .collect();
         references.sort_by_key(|&node| state.pos_of(node));
         let answers: Vec<bool> = references
-            .into_iter()
-            .map(|node| state.is_evolving_array_operation_target(node).unwrap())
+            .iter()
+            .map(|&node| {
+                state
+                    .is_evolving_array_operation_target(node, true)
+                    .unwrap()
+            })
             .collect();
         assert_eq!(answers, expected);
+        // Even when the caller ignores property tests, a numeric index
+        // still has to be checked, including through a comma expression.
+        let elements: Vec<usize> = references
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &node)| {
+                state
+                    .is_evolving_array_operation_target(node, false)
+                    .unwrap()
+                    .then_some(i)
+            })
+            .collect();
+        assert_eq!(elements, [8, 10]);
     });
 }
 
@@ -306,6 +339,17 @@ fn a_call_without_an_effects_signature_is_remembered_by_a_bit_of_its_links() {
             .collect();
         assert_eq!(again, first);
         assert_eq!(state.effects_signature_cache.len(), 2);
+
+        // Replace a slot with a different call, once for each answer kind.
+        for (i, j) in [(0, 1), (1, 0)] {
+            let index = calls[i].position() as usize % state.recent_effects.len();
+            state.recent_effects[index] = Some((calls[j], first[j]));
+            assert_eq!(state.get_effects_signature(calls[i]).unwrap(), first[i]);
+            assert_eq!(state.recent_effects[index], Some((calls[i], first[i])));
+            assert_eq!(state.get_effects_signature(calls[i]).unwrap(), first[i]);
+        }
+        state.release_finished_lookup_buffers();
+        assert!(state.recent_effects.iter().all(Option::is_none));
     });
 }
 
@@ -478,6 +522,45 @@ fn strict_rows(text: &str) -> Vec<(u32, u32, u32)> {
             })
             .collect()
     })
+}
+
+#[test]
+fn declaration_matching_preserves_for_in_narrowing_and_reassignments() {
+    // tsgo aa8149273 --strict --noEmit --target esnext.
+    let text = r#"function declaration(input: string | undefined, data: { id: string } | null) {
+  let n: string | undefined = "ok";
+  const start: string = n;
+  const { length: size } = { length: 1 };
+  const first: number = size;
+  const bad: string = input;
+  for (const key in data) {
+    const value: string = data.id;
+    n = undefined;
+    const again: string = n;
+  }
+  const last: string = n;
+}
+"#;
+    assert_eq!(
+        strict_rows(text),
+        ["bad", "again", "last"].map(|name| (
+            2322,
+            text.find(name).unwrap() as u32,
+            name.len() as u32
+        ))
+    );
+}
+
+#[test]
+fn a_start_uses_the_initial_type_and_captured_arrows_resume_outer_flow() {
+    // tsgo aa8149273 --strict --noEmit --target esnext.
+    let text = "function first(x: string | undefined) { const v: string = x; return v; }\n\
+                function kept(x: string | undefined) { const v: string = x!; return v; }\n\
+                function capture(x: string | undefined) { if (x) return () => { const v: string = x; return v; }; }\n";
+    assert_eq!(
+        strict_rows(text),
+        [(2322, text.find("v:").unwrap() as u32, 1)]
+    );
 }
 
 #[test]
@@ -1063,13 +1146,13 @@ fn reachability_bypasses_a_shared_answer_under_a_reduce_label() {
             .unwrap();
         state.replace_reduce_label((0, label), Some(origin));
         let expected = state
-            .is_reachable_flow_node_worker(0, shared, false)
+            .is_reachable_flow_node_worker(0, arena, shared, false)
             .unwrap();
         state.flow_node_reachable.insert((0, shared), !expected);
         state.last_flow_node = None;
         assert_eq!(
             state
-                .is_reachable_flow_node_worker(0, shared, false)
+                .is_reachable_flow_node_worker(0, arena, shared, false)
                 .unwrap(),
             expected
         );
@@ -1077,7 +1160,7 @@ fn reachability_bypasses_a_shared_answer_under_a_reduce_label() {
         state.last_flow_node = None;
         assert_eq!(
             state
-                .is_reachable_flow_node_worker(0, shared, false)
+                .is_reachable_flow_node_worker(0, arena, shared, false)
                 .unwrap(),
             !expected
         );
@@ -1205,7 +1288,18 @@ fn narrowing_uses_the_receiver_or_left_operand_for_presence() {
             }
             assert_eq!(operands.len(), 9);
             for (expr, presence) in operands {
+                use crate::narrow::NarrowingKind;
                 let mut query = super::FlowQuery::for_memo_test(state, expr);
+                let index = expr.position() as usize % state.narrowing_kinds.len();
+                let ordinary = NarrowingKind::ByKind(state.kind_of(expr));
+                let (kind, other) = if presence {
+                    (NarrowingKind::Presence, ordinary)
+                } else {
+                    (ordinary, NarrowingKind::Presence)
+                };
+                // A colliding entry must be ignored. Reuse the fresh
+                // classification on the other branch.
+                state.narrowing_kinds[index] = Some((tree.root, other));
                 for positive in [true, false] {
                     let facts = match (presence, positive) {
                         (true, true) => TypeFacts::NE_UNDEFINED_OR_NULL,
@@ -1228,6 +1322,7 @@ fn narrowing_uses_the_receiver_or_left_operand_for_presence() {
                         state.narrow_type(&mut query, ty, expr, positive).unwrap(),
                         expected
                     );
+                    assert_eq!(state.narrowing_kinds[index], Some((expr, kind)));
                     assert_eq!(counts(state), before);
                 }
             }

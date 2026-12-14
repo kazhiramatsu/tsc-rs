@@ -97,6 +97,36 @@ pub enum SignatureKind {
 
 tsc_types::id_type!(MembersId);
 
+const MEMBER_GROUPS: usize = 128;
+const RECENT_MEMBERS: usize = 1024;
+
+/// Raw lookup only. The caller still handles type-only exports, aliases,
+/// value flags and fallback members. A table may be republished in place
+/// after an early read, so every mutable borrow invalidates its group.
+struct MemberLookups {
+    generations: [u32; MEMBER_GROUPS],
+    slots: [MemberLookup; RECENT_MEMBERS],
+}
+
+#[derive(Clone, Copy, Default)]
+struct MemberLookup {
+    // Upper half: nonzero table position. Lower half: name index.
+    // An empty entry's zero key therefore cannot match any lookup.
+    key: u64,
+    generation: u32,
+    symbol: Option<SymbolId>,
+}
+
+impl MemberLookups {
+    fn invalidate(&mut self, table: MembersId) {
+        let generation = &mut self.generations[table.position() as usize % MEMBER_GROUPS];
+        *generation = generation.wrapping_add(1);
+        if *generation == 0 {
+            self.slots.fill(MemberLookup::default());
+        }
+    }
+}
+
 /// The checker's signatures and the minimum-argument memo kept beside them:
 /// the one owner of their storage, so its layout can change behind these
 /// methods. A signature's identity is its position, given in creation
@@ -596,7 +626,7 @@ pub type WideningContextId = usize;
 /// reads as a slice, and iterating it by value yields the ids, as iterating
 /// a copied `Vec` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SharedList<T: Clone>(Option<Arc<[T]>>);
+pub struct SharedList<T: Clone>(Option<tsc_types::ThinArcSlice<T>>);
 
 /// A resolved type's properties (see [`SharedList`]).
 pub type SymbolIds = SharedList<SymbolId>;
@@ -617,7 +647,10 @@ enum SignatureList {
     Shared(Arc<[SignatureId]>),
 }
 
-const _: () = assert!(size_of::<SignatureIds>() == size_of::<SharedList<SignatureId>>());
+const _: () = {
+    assert!(size_of::<SignatureIds>() == 16);
+    assert!(size_of::<SymbolIds>() == 8);
+};
 
 impl SignatureIds {
     /// The empty list.
@@ -811,27 +844,33 @@ impl<T: Clone> SharedList<T> {
     #[inline]
     pub(crate) fn from_nonempty_arc(list: Arc<[T]>) -> Self {
         debug_assert!(!list.is_empty());
-        Self(Some(list))
+        Self(Some(tsc_types::ThinArcSlice::new(list)))
     }
 
-    /// Bytes the list owns on the heap (its counts and records), for
-    /// memory accounting.
+    /// Count the underlying list and any out-of-line descriptor separately.
+    /// Different descriptors can point at the same original list.
+    fn shared_bytes(&self, mut claim: impl FnMut(*const T) -> bool) -> usize {
+        let Some(list) = &self.0 else {
+            return 0;
+        };
+        let mut bytes = 0;
+        if claim(list.as_ptr()) {
+            bytes += 2 * size_of::<usize>() + size_of_val::<[T]>(list);
+        }
+        if let Some(extra) = list.descriptor() {
+            if claim(Arc::as_ptr(&extra).cast()) {
+                bytes += 2 * size_of::<usize>() + size_of::<Arc<[T]>>();
+            }
+        }
+        bytes
+    }
+
     pub fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |list| {
-            2 * std::mem::size_of::<usize>() + std::mem::size_of_val::<[T]>(list)
-        })
+        self.shared_bytes(|_| true)
     }
 
     pub(crate) fn counted_heap_bytes(&self, seen: &mut rustc_hash::FxHashSet<*const T>) -> usize {
-        if self
-            .0
-            .as_ref()
-            .is_some_and(|list| seen.insert(list.as_ptr()))
-        {
-            self.heap_bytes()
-        } else {
-            0
-        }
+        self.shared_bytes(|ptr| seen.insert(ptr))
     }
 }
 
@@ -845,21 +884,33 @@ impl<T: Clone> Default for SharedList<T> {
 impl<T: Clone> From<Vec<T>> for SharedList<T> {
     #[inline]
     fn from(list: Vec<T>) -> Self {
-        Self((!list.is_empty()).then(|| Arc::from(list)))
+        if list.is_empty() {
+            Self::new()
+        } else {
+            Self::from_nonempty_arc(Arc::from(list))
+        }
     }
 }
 
 impl<T: Clone> From<Arc<[T]>> for SharedList<T> {
     #[inline]
     fn from(list: Arc<[T]>) -> Self {
-        Self((!list.is_empty()).then_some(list))
+        if list.is_empty() {
+            Self::new()
+        } else {
+            Self::from_nonempty_arc(list)
+        }
     }
 }
 
 impl<T: Clone> From<&[T]> for SharedList<T> {
     #[inline]
     fn from(list: &[T]) -> Self {
-        Self((!list.is_empty()).then(|| Arc::from(list)))
+        if list.is_empty() {
+            Self::new()
+        } else {
+            Self::from_nonempty_arc(Arc::from(list))
+        }
     }
 }
 
@@ -962,7 +1013,7 @@ pub struct MembersExtras {
 
 const _: () = {
     assert!(size_of::<InlineOrBox<MembersExtras>>() == size_of::<Option<Box<MembersExtras>>>());
-    assert!(size_of::<ResolvedMembers>() == 48);
+    assert!(size_of::<ResolvedMembers>() == 32);
 };
 
 impl Clone for ResolvedMembers {
@@ -1356,6 +1407,18 @@ pub(crate) enum DeferredDiagnostic {
 /// The member-reset epoch and viable positions of a contextual union/name pair.
 pub(crate) type ContextualRelevantPositions = (u64, Arc<[u32]>);
 
+type CombinedNodeFlagsSlot = std::cell::Cell<Option<(NodeId, tsc_types::NodeFlags)>>;
+
+/// A direct-mapped set of persistent symbol positions. Its fixed length
+/// is also the range of the slot calculation on the read path.
+pub(crate) const SYMBOL_FRONT_SIZE: usize = 4096;
+type SymbolFront = Box<[std::cell::Cell<u32>; SYMBOL_FRONT_SIZE]>;
+type ModifierFront = Box<[std::cell::Cell<(u32, i32)>; 2 * SYMBOL_FRONT_SIZE]>;
+
+// Keep the binder at the base and the types and links within a short
+// displacement. The default layout places the entire links table ahead
+// of the type store and its frequently read option flags.
+#[repr(C)]
 pub struct CheckerState<'a> {
     pub binder: ProgramBinder<'a>,
     pub options: &'a CompilerOptions,
@@ -1407,6 +1470,7 @@ pub struct CheckerState<'a> {
     pub(crate) signature_instantiations:
         rustc_hash::FxHashMap<(SignatureId, tsc_types::TypeListId), SignatureId>,
     members: Vec<ResolvedMembers>,
+    member_lookups: Box<MemberLookups>,
     /// tsrs: do not shortcut a table while a reentrant member resolution may be building it.
     pub(crate) members_resolving: usize,
     pub(crate) intersection_recursion_ids:
@@ -1966,6 +2030,15 @@ pub struct CheckerState<'a> {
     /// every call it passes, and the bit is read from the links record the
     /// call's resolved signature already lies in.
     pub(crate) effects_signature_cache: rustc_hash::FxHashMap<NodeId, SignatureId>,
+    /// Direct slots in front of the node bit and the positive map. Each
+    /// published answer lasts for the check, including across speculation.
+    pub(crate) recent_effects: Box<crate::narrow::RecentEffects>,
+    /// Dispatch for recently visited conditions. Depends only on the
+    /// published syntax, including the operand's parent and operator.
+    pub(crate) narrowing_kinds: Box<crate::narrow::NarrowingKinds>,
+    /// Recent declarations without a question mark or initializer.
+    /// Eviction repeats two field reads. No symbol or type is retained.
+    pub(crate) required_parameters: Box<[Option<NodeId>; 256]>,
     // ---- M4 5.0: the diags sink ----
     /// tsc `diagnostics` (createDiagnosticCollection) — the semantic
     /// sink; the driver (5.4) drains it per program.
@@ -2158,27 +2231,31 @@ pub struct CheckerState<'a> {
     /// `Some(None)` records an attempted miss so repeated JSX nodes do
     /// not duplicate the runtime-module diagnostic.
     pub(crate) jsx_implicit_import_containers: rustc_hash::FxHashMap<usize, Option<SymbolId>>,
-    /// tsgo getCombinedNodeFlagsCached: the last tree-stable node and result.
-    pub(crate) combined_node_flags_cache: std::cell::Cell<Option<(NodeId, tsc_types::NodeFlags)>>,
+    /// getCombinedNodeFlags reads only the published tree. A slot is
+    /// valid for its exact node throughout this checker, even across
+    /// speculative restores. Eviction just repeats the parent walk.
+    pub(crate) combined_node_flags_cache: Box<[CombinedNodeFlagsSlot; 256]>,
     /// Persistent symbols with at most one declaration that were last found
     /// not deprecated, a slot holding the symbol's index plus one (zero for
     /// an empty slot): [`CheckerState::is_deprecated_symbol`] asks it first.
-    pub(crate) not_deprecated_front: Box<[std::cell::Cell<u32>]>,
+    pub(crate) not_deprecated_front: SymbolFront,
     /// Persistent class members last found neither private nor named by a
     /// private identifier, kept as `not_deprecated_front` keeps its
     /// symbols: [`CheckerState::mark_property_as_referenced`] asks it first.
-    pub(crate) not_private_front: Box<[std::cell::Cell<u32>]>,
+    pub(crate) not_private_front: SymbolFront,
     /// Persistent symbols last found not to be static private identifier
     /// properties, kept the same way
     /// ([`CheckerState::is_static_private_identifier_property`]).
-    pub(crate) not_static_private_front: Box<[std::cell::Cell<u32>]>,
+    pub(crate) not_static_private_front: SymbolFront,
     /// The declaration modifier flags of the persistent symbols last
     /// asked: two cells a slot (the read side, the write side), each a
     /// symbol's index plus one and its flags
     /// ([`CheckerState::get_declaration_modifier_flags_from_symbol_write`]).
-    pub(crate) declaration_modifier_front: Box<[std::cell::Cell<(u32, i32)>]>,
+    pub(crate) declaration_modifier_front: ModifierFront,
     /// The syntactic container of a starting parent in this published program.
-    pub(crate) control_flow_containers: [crate::expr::ControlFlowContainerSlot; 16],
+    pub(crate) control_flow_containers: [crate::expr::ControlFlowContainerSlot; 256],
+    pub(crate) local_scopes: Box<crate::program::RecentScopes<'a>>,
+    pub(crate) local_probes: Box<[crate::resolve::LocalProbe; crate::resolve::LOCAL_PROBES]>,
     /// tsc `node.jsDoc.jsDocCache` (getJSDocTagsWorker): effective,
     /// ownership-filtered tags are syntax-stable and computed once per
     /// host. The checker keeps the cache outside the immutable arena.
@@ -2218,10 +2295,8 @@ pub struct CheckerState<'a> {
     /// merge-target, per checker. A side map — NOT a symbol field —
     /// so shared (cached) lib binders stay immutable across programs.
     pub(crate) merged_symbols: rustc_hash::FxHashMap<SymbolId, SymbolId>,
-    /// One bit per symbol (by its dense index): whether `merged_symbols`
-    /// has it. tsgo tests `symbol.MergeId != 0` before its map; here the
-    /// map is asked only for the few symbols that were merged.
-    pub(crate) merged_symbol_bits: Vec<u64>,
+    /// A clear bit rules out a merge. A set bit requires a full lookup.
+    pub(crate) merged_symbol_bits: Box<[u64; crate::merge::MERGE_WORDS]>,
     /// The relation checker's work lists, kept between calls instead of
     /// allocated per `checkTypeRelatedTo` (tsrs recycles them likewise).
     #[allow(clippy::vec_box)] // Active walks and frame loans transfer individual boxes.
@@ -2242,6 +2317,8 @@ impl<'a> CheckerState<'a> {
     /// Publish no borrowed view to the detached cleanup worker. The driver has
     /// already copied the order reasons, marks, diagnostics and work counters.
     pub(crate) fn defer_finished_storage(&mut self) {
+        self.member_lookups.slots.fill(MemberLookup::default());
+        self.recent_effects.fill(None);
         let storage = (
             self.tables.take_finished_storage(),
             self.binder.take_finished_storage(),
@@ -2345,7 +2422,6 @@ impl<'a> CheckerState<'a> {
             std::mem::take(&mut self.resolution_property_names),
             std::mem::take(&mut self.resolution_serials),
             std::mem::take(&mut self.merged_symbols),
-            std::mem::take(&mut self.merged_symbol_bits),
             std::mem::take(&mut self.merged_symbol_sources),
             std::mem::take(&mut self.array_variances),
             std::mem::take(&mut self.augment_filter),
@@ -2368,6 +2444,7 @@ impl<'a> CheckerState<'a> {
             drop(std::mem::take(map));
         }
 
+        self.recent_effects.fill(None);
         release(&mut self.effects_signature_cache);
         release(&mut self.generic_object_flags);
         release(&mut self.cached_types);
@@ -2513,6 +2590,7 @@ impl<'a> CheckerState<'a> {
             self.members.len(),
             self.members.len() * std::mem::size_of::<ResolvedMembers>()
                 + members_heap
+                + std::mem::size_of::<MemberLookups>()
                 + self.index_info_components.capacity() * std::mem::size_of::<Box<[NodeId]>>()
                 + self
                     .index_info_components
@@ -2929,6 +3007,10 @@ impl<'a> CheckerState<'a> {
             assignment_marking_depth: 0,
             signature_instantiations: rustc_hash::FxHashMap::default(),
             members: Vec::new(),
+            member_lookups: Box::new(MemberLookups {
+                generations: [0; MEMBER_GROUPS],
+                slots: [MemberLookup::default(); RECENT_MEMBERS],
+            }),
             members_resolving: 0,
             intersection_recursion_ids: Default::default(),
             augment_filter: None,
@@ -3083,6 +3165,9 @@ impl<'a> CheckerState<'a> {
             switch_types_cache: rustc_hash::FxHashMap::default(),
             exhaustive_switch_cache: rustc_hash::FxHashMap::default(),
             effects_signature_cache: rustc_hash::FxHashMap::default(),
+            recent_effects: Box::new([None; crate::narrow::EFFECT_SLOTS]),
+            narrowing_kinds: Box::new([None; crate::narrow::NARROWING_SLOTS]),
+            required_parameters: Box::new([None; 256]),
             diagnostics: DiagnosticSink::default(),
             visible_global_diagnostics: Vec::new(),
             partially_checked_ranges: rustc_hash::FxHashMap::default(),
@@ -3122,19 +3207,20 @@ impl<'a> CheckerState<'a> {
             requested_external_emit_helpers: rustc_hash::FxHashMap::default(),
             distributed_type_parameters: rustc_hash::FxHashMap::default(),
             jsx_implicit_import_containers: rustc_hash::FxHashMap::default(),
-            combined_node_flags_cache: Default::default(),
-            not_deprecated_front: vec![std::cell::Cell::new(0); 1 << Self::NOT_DEPRECATED_BITS]
-                .into_boxed_slice(),
-            not_private_front: vec![std::cell::Cell::new(0); 1 << Self::NOT_DEPRECATED_BITS]
-                .into_boxed_slice(),
-            not_static_private_front: vec![std::cell::Cell::new(0); 1 << Self::NOT_DEPRECATED_BITS]
-                .into_boxed_slice(),
-            declaration_modifier_front: vec![
-                std::cell::Cell::new((0, 0));
-                2 << Self::NOT_DEPRECATED_BITS
-            ]
-            .into_boxed_slice(),
-            control_flow_containers: Default::default(),
+            combined_node_flags_cache: Box::new([const { std::cell::Cell::new(None) }; 256]),
+            not_deprecated_front: Box::new([const { std::cell::Cell::new(0) }; SYMBOL_FRONT_SIZE]),
+            not_private_front: Box::new([const { std::cell::Cell::new(0) }; SYMBOL_FRONT_SIZE]),
+            not_static_private_front: Box::new(
+                [const { std::cell::Cell::new(0) }; SYMBOL_FRONT_SIZE],
+            ),
+            declaration_modifier_front: Box::new(
+                [const { std::cell::Cell::new((0, 0)) }; 2 * SYMBOL_FRONT_SIZE],
+            ),
+            control_flow_containers: std::array::from_fn(|_| Default::default()),
+            local_scopes: Box::default(),
+            local_probes: Box::new(
+                [crate::resolve::LocalProbe::EMPTY; crate::resolve::LOCAL_PROBES],
+            ),
             jsdoc_tag_cache: Default::default(),
             global_type_memos: Default::default(),
             decorator_context_override_type_cache: Default::default(),
@@ -3145,7 +3231,7 @@ impl<'a> CheckerState<'a> {
             resolution_serials: Vec::new(),
             resolution_start: 0,
             merged_symbols: rustc_hash::FxHashMap::default(),
-            merged_symbol_bits: Vec::new(),
+            merged_symbol_bits: Box::new([0; crate::merge::MERGE_WORDS]),
             relation_work_pool: Default::default(),
             conditional_branches: vec![
                 crate::conditional::ConditionalBranchSlot::default();
@@ -3410,6 +3496,36 @@ impl<'a> CheckerState<'a> {
         &self.members[id.index() as usize]
     }
 
+    #[inline]
+    pub(crate) fn lookup_member(
+        &mut self,
+        ty: TypeId,
+        table: MembersId,
+        key: crate::member_table::HashedName,
+    ) -> Option<SymbolId> {
+        let tag = (u64::from(table.position()) << 32) | u64::from(key.name.index());
+        // The receiver is ready before fetching its resolved table. Use
+        // it only to choose a slot. The table, name and generation must
+        // still match, even when the receiver is unchanged.
+        let slot = (key.hash() as usize ^ ty.position() as usize) % RECENT_MEMBERS;
+        let generation = self.member_lookups.generations[table.position() as usize % MEMBER_GROUPS];
+        let entry = self.member_lookups.slots[slot];
+        if entry.key == tag && entry.generation == generation {
+            debug_assert_eq!(
+                entry.symbol,
+                self.members_of(table).members.get_hashed(&self.binder, key)
+            );
+            return entry.symbol;
+        }
+        let symbol = self.members_of(table).members.get_hashed(&self.binder, key);
+        self.member_lookups.slots[slot] = MemberLookup {
+            key: tag,
+            generation,
+            symbol,
+        };
+        symbol
+    }
+
     /// In-place mutation for tsc's repeated setStructuredTypeMembers
     /// over the SAME ResolvedType object (resolveObjectTypeMembers
     /// 57829/57840: the early write makes partial members observable
@@ -3417,6 +3533,7 @@ impl<'a> CheckerState<'a> {
     /// tsrs-native: mutable MembersId arena accessor required by Rust
     /// ownership; tsc mutates the object directly.
     pub fn members_mut(&mut self, id: MembersId) -> &mut ResolvedMembers {
+        self.member_lookups.invalidate(id);
         let members = &mut self.members[id.index() as usize];
         members.forget_weak_properties();
         members
@@ -4102,6 +4219,13 @@ pub(crate) struct MapperCacheKey {
     pub(crate) alias_arguments: Option<tsc_types::TypeListId>,
 }
 
+impl MapperCacheKey {
+    #[inline]
+    fn is_plain(self) -> bool {
+        self.alias_symbol.is_none() && self.alias_arguments.is_none()
+    }
+}
+
 /// One active mapper scope. Both tables expire together when inference
 /// resolves or the scope is popped, including a speculative rollback.
 ///
@@ -4113,6 +4237,9 @@ pub(crate) struct MapperCacheKey {
 pub(crate) struct ActiveMapperCache {
     front_keys: [TypeId; ACTIVE_MAPPER_FRONT],
     front_values: [TypeId; ACTIVE_MAPPER_FRONT],
+    // One bit per low-five-bit suffix of the inline keys. A hit must
+    // still compare the complete TypeId. Keys only leave together.
+    front_presence: u32,
     front_len: u8,
     plain: rustc_hash::FxHashMap<TypeId, TypeId>,
     aliased: rustc_hash::FxHashMap<MapperCacheKey, TypeId>,
@@ -4126,6 +4253,7 @@ impl Default for ActiveMapperCache {
         Self {
             front_keys: [TypeId::new(0); ACTIVE_MAPPER_FRONT],
             front_values: [TypeId::new(0); ACTIVE_MAPPER_FRONT],
+            front_presence: 0,
             front_len: 0,
             plain: Default::default(),
             aliased: Default::default(),
@@ -4135,47 +4263,84 @@ impl Default for ActiveMapperCache {
 
 impl ActiveMapperCache {
     #[inline]
+    fn front_bit(ty: TypeId) -> u32 {
+        1u32.wrapping_shl(ty.position())
+    }
+
+    #[inline]
     fn front_position(&self, ty: TypeId) -> Option<usize> {
+        if self.front_presence & Self::front_bit(ty) == 0 {
+            debug_assert!(!self.front_keys[..usize::from(self.front_len)].contains(&ty));
+            return None;
+        }
         self.front_keys[..usize::from(self.front_len)]
             .iter()
             .position(|&key| key == ty)
     }
 
+    #[inline]
     pub(crate) fn get(&self, key: &MapperCacheKey) -> Option<&TypeId> {
-        if key.alias_symbol.is_none() && key.alias_arguments.is_none() {
+        if key.is_plain() {
             if let Some(position) = self.front_position(key.ty) {
                 return Some(&self.front_values[position]);
             }
-            // The map holds answers only once the inline entries are full.
             if self.plain.is_empty() {
-                None
-            } else {
-                self.plain.get(&key.ty)
+                return None;
             }
+        }
+        self.get_hashed(*key)
+    }
+
+    // Most scopes stay entirely in the inline arrays. Keep the hash
+    // probes out of the recursive instantiation frame.
+    #[inline(never)]
+    fn get_hashed(&self, key: MapperCacheKey) -> Option<&TypeId> {
+        if key.is_plain() {
+            self.plain.get(&key.ty)
         } else {
-            self.aliased.get(key)
+            self.aliased.get(&key)
         }
     }
 
+    #[inline]
     pub(crate) fn insert(&mut self, key: MapperCacheKey, value: TypeId) {
-        if key.alias_symbol.is_none() && key.alias_arguments.is_none() {
+        if key.is_plain() {
             if let Some(position) = self.front_position(key.ty) {
                 // As a map's insert: the later answer replaces the earlier.
                 self.front_values[position] = value;
-            } else if usize::from(self.front_len) < ACTIVE_MAPPER_FRONT {
-                let at = usize::from(self.front_len);
-                self.front_keys[at] = key.ty;
-                self.front_values[at] = value;
-                self.front_len += 1;
-            } else {
-                self.plain.insert(key.ty, value);
+                return;
             }
+        }
+        self.insert_after_miss(key, value);
+    }
+
+    /// Append without another scan. The key is known to be absent
+    /// from the inline entries. Hash tables still replace on a hit.
+    #[inline]
+    pub(crate) fn insert_after_miss(&mut self, key: MapperCacheKey, value: TypeId) {
+        debug_assert!(!key.is_plain() || self.front_position(key.ty).is_none());
+        if key.is_plain() && usize::from(self.front_len) < ACTIVE_MAPPER_FRONT {
+            let at = usize::from(self.front_len);
+            self.front_presence |= Self::front_bit(key.ty);
+            self.front_keys[at] = key.ty;
+            self.front_values[at] = value;
+            self.front_len += 1;
+        } else {
+            self.insert_hashed(key, value);
+        }
+    }
+
+    #[inline(never)]
+    fn insert_hashed(&mut self, key: MapperCacheKey, value: TypeId) {
+        if key.is_plain() {
+            self.plain.insert(key.ty, value);
         } else {
             self.aliased.insert(key, value);
         }
     }
 
     pub(crate) fn clear(&mut self) {
+        self.front_presence = 0;
         self.front_len = 0;
         self.plain.clear();
         self.aliased.clear();
@@ -4185,7 +4350,17 @@ impl ActiveMapperCache {
     /// large allocation when the exiting scope used little of its capacity
     /// (a scope that stayed within its inline entries used none of it, and
     /// its clear costs nothing: the map keeps its storage).
+    #[inline]
     pub(crate) fn clear_on_pop(&mut self) {
+        self.front_presence = 0;
+        self.front_len = 0;
+        if !self.plain.is_empty() || !self.aliased.is_empty() {
+            self.clear_overflow_on_pop();
+        }
+    }
+
+    #[inline(never)]
+    fn clear_overflow_on_pop(&mut self) {
         fn clear_map<K, V>(map: &mut rustc_hash::FxHashMap<K, V>) {
             let capacity = map.capacity();
             if capacity >= 1024 && !map.is_empty() && map.len() <= capacity / 8 {
@@ -4194,7 +4369,6 @@ impl ActiveMapperCache {
                 map.clear();
             }
         }
-        self.front_len = 0;
         clear_map(&mut self.plain);
         clear_map(&mut self.aliased);
     }
@@ -4212,13 +4386,19 @@ impl ActiveMapperCache {
 
 impl<T: Clone> SharedList<T> {
     pub(crate) fn heap_bytes_once(&self, usage: &mut tsc_diagnostics::MemoryUsage) -> usize {
-        self.0.as_ref().map_or(0, |list| {
-            if usage.claim_arc(list) {
-                self.heap_bytes()
-            } else {
-                0
+        let Some(list) = &self.0 else {
+            return 0;
+        };
+        let mut bytes = 0;
+        if usage.claim_arc(&list.to_arc()) {
+            bytes += 2 * size_of::<usize>() + size_of_val::<[T]>(list);
+        }
+        if let Some(extra) = list.descriptor() {
+            if usage.claim_arc(&extra) {
+                bytes += 2 * size_of::<usize>() + size_of::<Arc<[T]>>();
             }
-        })
+        }
+        bytes
     }
 }
 

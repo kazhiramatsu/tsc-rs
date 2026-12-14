@@ -1110,18 +1110,20 @@ fn generic_union_constraints_keep_plain_types_and_recursive_constraints() {
 
 #[test]
 fn control_flow_container_cache_matches_the_parent_walk_after_collisions() {
-    let text = "namespace M { function f() { one + two; ((() => three))(); pass(() => four); }
+    let text = "namespace M { function f() { { one + two; ((() => { return three; }))(); } pass(() => { return four; }); }
                 class C { x = five + six; } seven + eight; }";
-    with_program_state(&[("a.ts", text)], &CompilerOptions::default(), |state| {
+    // Exercise replacement even if the number of slots changes.
+    let text = format!("{text}{}", "nine + ten;".repeat(300));
+    with_program_state(&[("a.ts", &text)], &CompilerOptions::default(), |state| {
         let tree = state.binder.source(0);
         let nodes: Vec<_> = tree.arena.node_ids().collect();
         let mut replaced = false;
         for &node in nodes.iter().chain(nodes.iter().rev()) {
             let parent = state.parent_of(node);
-            let expected = parent.and_then(|id| state.walk_control_flow_container(id));
+            let expected = parent.and_then(|id| state.walk_control_flow_container::<false>(id));
             if let Some(parent) = parent {
                 let slot = &state.control_flow_containers
-                    [parent.index() as usize % state.control_flow_containers.len()];
+                    [parent.position() as usize % state.control_flow_containers.len()];
                 replaced |= slot.get().is_some_and(|(old, _)| old != parent);
             }
             assert_eq!(state.get_control_flow_container(node), expected);

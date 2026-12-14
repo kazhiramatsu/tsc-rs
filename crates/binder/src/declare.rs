@@ -145,7 +145,7 @@ pub struct BinderWorker<'a> {
 pub struct BindData {
     pub common_js_module_indicator: Option<NodeId>,
     pub symbols: SymbolArena,
-    pub node_symbol: NodeSymbolMap,
+    pub node_symbol: BoundNodeSymbols,
     pub node_local_symbol: FxHashMap<NodeId, SymbolId>,
     pub locals: FxHashMap<NodeId, SymbolTable>,
     pub bind_diagnostics: DiagnosticList,
@@ -221,7 +221,7 @@ impl BindData {
     /// added to `spans`. (The hash maps and the flow nodes are on the heap.)
     pub fn published_spans(&self, spans: &mut Vec<(usize, usize)>) {
         spans.extend(self.symbols.published_span());
-        spans.extend(self.node_symbol.published_span());
+        self.node_symbol.published_spans(spans);
         spans.extend(self.node_flow.published_span());
     }
 
@@ -236,7 +236,7 @@ impl BindData {
         usage.classifiable_name_initialized_bytes += initialized;
         usage.classifiable_name_bytes += requested;
         usage.heap_record_bytes += self.symbols.record_heap_bytes()
-            + self.node_symbol.slots.heap_capacity_bytes()
+            + self.node_symbol.heap_capacity_bytes()
             + self.node_flow.slots.heap_capacity_bytes()
             + map_bytes(&self.node_flow.overflow);
         usage.declaration_store_bytes += self.symbols.declaration_store_bytes();
@@ -288,7 +288,7 @@ impl BindData {
         Self {
             common_js_module_indicator: binder.common_js_module_indicator,
             symbols: binder.symbols.clone(),
-            node_symbol: binder.node_symbol.clone(),
+            node_symbol: binder.node_symbol.clone().pack(),
             node_local_symbol: binder.node_local_symbol.clone(),
             locals: kept_locals(binder.locals.clone()),
             bind_diagnostics: binder.bind_diagnostics.clone(),
@@ -894,17 +894,21 @@ impl<'a> BinderWorker<'a> {
         let sym = self.symbols.symbol_mut(symbol);
         sym.flags |= symbol_flags;
         self.node_symbol.insert(node, symbol);
-        // appendIfUnique
-        if !self.symbols.symbol(symbol).declarations().contains(&node) {
-            self.symbols.push_declaration(symbol, node);
-        }
-        let sym = self.symbols.symbol_mut(symbol);
-        if sym.extras().const_enum_only_module == Some(true)
-            && sym
+        // appendIfUnique. For a new symbol the list is empty and
+        // const_enum_only_module cannot be set. Keep the same record
+        // borrowed across the node map write and the first append.
+        if !sym.try_add_first_declaration(node) {
+            if !sym.declarations().contains(&node) {
+                self.symbols.push_declaration(symbol, node);
+            }
+            let sym = self.symbols.symbol_mut(symbol);
+            if sym
                 .flags
                 .intersects(SymbolFlags::FUNCTION | SymbolFlags::CLASS | SymbolFlags::REGULAR_ENUM)
-        {
-            sym.extras_mut().const_enum_only_module = Some(false);
+                && sym.extras().const_enum_only_module == Some(true)
+            {
+                sym.extras_mut().const_enum_only_module = Some(false);
+            }
         }
         if symbol_flags.intersects(SymbolFlags::VALUE) {
             self.set_value_declaration(symbol, node);
@@ -1381,7 +1385,7 @@ impl BinderWorker<'_> {
 
         BindIdentityFields {
             symbols,
-            node_symbol,
+            node_symbol: &mut node_symbol.slots,
             node_local_symbol,
             locals,
             classifiable_names,
@@ -1403,7 +1407,7 @@ impl BinderWorker<'_> {
 /// Both a live worker and an owned completed bind relocate the same fields.
 struct BindIdentityFields<'a> {
     symbols: &'a mut SymbolArena,
-    node_symbol: &'a mut NodeSymbolMap,
+    node_symbol: &'a mut [NodeSlot<SymbolId>],
     node_local_symbol: &'a mut FxHashMap<NodeId, SymbolId>,
     locals: &'a mut FxHashMap<NodeId, SymbolTable>,
     classifiable_names: &'a mut EscapedNameSet,
@@ -1460,7 +1464,8 @@ impl BindIdentityFields<'_> {
         // order the entries are visited in, so the maps are rewritten in
         // place (no key list, no sort).
         node_symbol
-            .values_mut()
+            .iter_mut()
+            .filter_map(|slot| slot.0.as_mut())
             .try_for_each(|symbol| symbol_relocation.symbol(symbol))?;
         node_local_symbol
             .values_mut()
@@ -1590,7 +1595,7 @@ impl BindData {
         } = self;
         BindIdentityFields {
             symbols,
-            node_symbol,
+            node_symbol: node_symbol.slots.records_mut(),
             node_local_symbol,
             locals,
             classifiable_names,
@@ -1676,7 +1681,7 @@ fn relocate_private_table_keys(
         return Ok(());
     }
     let old_table = std::mem::take(table);
-    table.reserve(old_table.len());
+    table.reserve_declarations(old_table.len());
     for (mut name, symbol) in old_table {
         serial_relocation.name(&mut name)?;
         if table.insert(name, symbol).is_some() {
@@ -1768,10 +1773,13 @@ impl BinderWorker<'_> {
         let mut flow = flow;
         flow.freeze();
         flow.rehome();
+        if symbols.identity_lease().is_some() {
+            flow.resolve_declaration_symbols(&node_symbol);
+        }
         BindData {
             common_js_module_indicator,
             symbols,
-            node_symbol,
+            node_symbol: node_symbol.pack(),
             node_local_symbol,
             locals: kept_locals(locals),
             bind_diagnostics,
@@ -1823,18 +1831,16 @@ pub fn published_has_locals(node: NodeId) -> bool {
     tsc_syntax::published_node(node).flags & HAS_LOCALS != 0
 }
 
-/// tsc node.symbol for one source: one slot per node of the file, indexed by
-/// the node's offset from the arena base, instead of a hash map keyed by
-/// NodeId. About one node in eight declares a symbol, so the table is small,
-/// and both the binder's inserts and the checker's lookups are a bounds check
-/// and an index.
+/// Mutable scratch for a file during binding. After its last insertion
+/// the binder packs the occupied slots into [`BoundNodeSymbols`].
 #[derive(Clone, Debug, Default)]
 pub struct DenseNodeMap<V>
 where
     NodeSlot<V>: StoreRecord,
 {
     base: u32,
-    slots: StoreVec<NodeSlot<V>>,
+    slots: Vec<NodeSlot<V>>,
+    words: StoreVec<SymbolWord>,
 }
 
 /// One node's entry of a [`DenseNodeMap`].
@@ -1849,13 +1855,217 @@ impl<V> Default for NodeSlot<V> {
 }
 
 impl StoreRecord for NodeSlot<SymbolId> {
+    const REGION: usize = tsc_store::claimed::NODE_SYMBOL_REGION;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SymbolWord {
+    mask: u32,
+    first: u32,
+}
+
+impl StoreRecord for SymbolWord {
     const REGION: usize = 4;
 }
 
-/// tsc `node.symbol` of a published, bound node.
+impl SymbolWord {
+    const WIDTH: u32 = u32::BITS;
+
+    #[inline(always)]
+    fn position(self, node: NodeId) -> Option<u32> {
+        let bit = 1u32 << (node.index() % Self::WIDTH);
+        if self.mask & bit == 0 {
+            return None;
+        }
+        Some(self.first + (self.mask & (bit - 1)).count_ones())
+    }
+}
+
+/// A group that must be read from its own file. A group shared between
+/// adjacent files never has a writer in the process-wide directory.
+pub struct FileLocalSymbols;
+
+/// The published `node.symbol`. Inside a source the bit preceding each
+/// occupied slot gives its rank in the packed symbols. Partial groups
+/// and a bind still held by its worker use the file's own map.
 #[inline(always)]
-pub fn published_node_symbol(node: NodeId) -> Option<SymbolId> {
-    tsc_store::get::<NodeSlot<SymbolId>>(node.position()).0
+pub fn published_node_symbol(node: NodeId) -> Result<Option<SymbolId>, FileLocalSymbols> {
+    let word = *tsc_store::get::<SymbolWord>(node.index() / SymbolWord::WIDTH);
+    if word.first == 0 {
+        return Err(FileLocalSymbols);
+    }
+    Ok(word
+        .position(node)
+        .and_then(|p| tsc_store::get::<NodeSlot<SymbolId>>(p).0))
+}
+
+/// The occupied `node.symbol` entries, in node order. The directory owns
+/// only complete groups. The two incomplete groups are local to this file
+/// so no alignment or padding is needed in the syntax identity space.
+#[derive(Clone, Debug)]
+pub struct BoundNodeSymbols {
+    base: u32,
+    end: u32,
+    first: u32,
+    words: StoreVec<SymbolWord>,
+    head: SymbolWord,
+    tail: SymbolWord,
+    slots: tsc_store::claimed::ClaimedSlice<NodeSlot<SymbolId>>,
+}
+
+impl DenseNodeMap<SymbolId> {
+    pub(crate) fn pack(self) -> BoundNodeSymbols {
+        let Self {
+            base,
+            mut slots,
+            mut words,
+        } = self;
+        let end = base + slots.len() as u32;
+        let width = SymbolWord::WIDTH;
+        let first_group = base.div_ceil(width);
+        let complete = (end / width).saturating_sub(first_group);
+        if !words.is_published() {
+            words.resize(complete as usize, SymbolWord::default());
+        }
+        assert_eq!(words.len(), complete as usize);
+
+        // Compact in place. Bits are visited in increasing order, so the
+        // write cursor cannot overtake the next slot we need to read.
+        #[inline(always)]
+        fn collect(
+            slots: &mut [NodeSlot<SymbolId>],
+            read: usize,
+            write: &mut usize,
+            len: usize,
+            shift: u32,
+        ) -> SymbolWord {
+            let first = *write as u32;
+            let mut mask = 0u32;
+            if len == SymbolWord::WIDTH as usize {
+                // A fixed-size, branch-free scan lets the optimizer build
+                // the mask in parallel. Only copy occupied entries.
+                let group = slots[read..]
+                    .first_chunk::<{ SymbolWord::WIDTH as usize }>()
+                    .unwrap();
+                for (bit, slot) in group.iter().enumerate() {
+                    mask |= u32::from(slot.0.is_some()) << bit;
+                }
+                let mut bits = mask;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    slots[*write] = slots[read + bit];
+                    *write += 1;
+                    bits &= bits - 1;
+                }
+            } else {
+                for bit in 0..len {
+                    let value = slots[read + bit];
+                    if value.0.is_some() {
+                        mask |= 1 << bit;
+                        slots[*write] = value;
+                        *write += 1;
+                    }
+                }
+            }
+            SymbolWord {
+                first,
+                mask: mask << shift,
+            }
+        }
+
+        let mut write = 0;
+        let mut read = ((base.wrapping_neg() % width) as usize).min(slots.len());
+        let mut head = collect(&mut slots, 0, &mut write, read, base % width);
+        for word in &mut *words {
+            *word = collect(&mut slots, read, &mut write, width as usize, 0);
+            read += width as usize;
+        }
+        let remainder = slots.len() - read;
+        let mut tail = collect(&mut slots, read, &mut write, remainder, 0);
+
+        let slots = tsc_store::claimed::ClaimedSlice::new(&slots[..write]);
+        // Zero is reserved for unpublished directory words. If the
+        // entire file is empty no bit can cause a slot load.
+        let first = slots.position().unwrap_or(1);
+        head.first += first;
+        tail.first += first;
+        for word in &mut *words {
+            word.first += first;
+        }
+        BoundNodeSymbols {
+            base,
+            end,
+            first,
+            words,
+            head,
+            tail,
+            slots,
+        }
+    }
+}
+
+impl BoundNodeSymbols {
+    pub fn get(&self, node: &NodeId) -> Option<&SymbolId> {
+        if !(self.base..self.end).contains(&node.index()) {
+            return None;
+        }
+        let group = node.index() / SymbolWord::WIDTH;
+        let start = self.base.div_ceil(SymbolWord::WIDTH);
+        let word = if group < start {
+            self.head
+        } else {
+            self.words
+                .get((group - start) as usize)
+                .copied()
+                .unwrap_or(self.tail)
+        };
+        self.slots.records()[(word.position(*node)? - self.first) as usize]
+            .0
+            .as_ref()
+    }
+
+    pub fn contains_key(&self, node: &NodeId) -> bool {
+        self.get(node).is_some()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (NodeId, SymbolId)> + '_ {
+        (self.base..self.end).filter_map(|index| {
+            let id = NodeId::new(index);
+            self.get(&id).copied().map(|symbol| (id, symbol))
+        })
+    }
+
+    fn published_spans(&self, spans: &mut Vec<(usize, usize)>) {
+        spans.extend(self.words.published_span());
+        spans.extend(self.slots.published_span());
+    }
+
+    fn heap_capacity_bytes(&self) -> usize {
+        self.words.heap_capacity_bytes() + self.slots.heap_capacity_bytes()
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.words) + std::mem::size_of_val(self.slots.records())
+    }
+}
+
+impl std::ops::Index<&NodeId> for BoundNodeSymbols {
+    type Output = SymbolId;
+    fn index(&self, node: &NodeId) -> &SymbolId {
+        self.get(node).expect("node carries an entry")
+    }
+}
+
+impl PartialEq for BoundNodeSymbols {
+    fn eq(&self, other: &Self) -> bool {
+        self.base == other.base && self.iter().eq(other.iter())
+    }
+}
+
+impl PartialEq<NodeSymbolMap> for BoundNodeSymbols {
+    fn eq(&self, other: &NodeSymbolMap) -> bool {
+        self.base == other.base && self.iter().eq(other.iter())
+    }
 }
 
 /// tsc `node.flowNode` of a published, bound node, from its slot alone:
@@ -2012,28 +2222,20 @@ impl<V: Copy> DenseNodeMap<V>
 where
     NodeSlot<V>: StoreRecord,
 {
-    /// Where the published slots are (`StoreVec::published_span`).
-    pub fn published_span(&self) -> Option<(usize, usize)> {
-        self.slots.published_span()
-    }
-
-    /// Bytes this map owns, for memory accounting.
-    pub fn heap_bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<Option<V>>()
-    }
-
-    /// The empty map of `arena`'s nodes: in the store at their positions for
-    /// a published tree, where a Program reads it.
+    /// Make the directory addressable immediately. Until packing, its
+    /// words are zero and a snapshot reads the source's own map.
     pub fn for_tree(arena: &NodeArena) -> Self {
+        let base = arena.node_base();
+        let len = arena.len() as u32;
+        let words = if arena.is_published() {
+            StoreVec::claim_complete_groups(base, len, SymbolWord::WIDTH)
+        } else {
+            StoreVec::new()
+        };
         Self {
-            base: arena.node_base(),
-            slots: if arena.is_published() {
-                StoreVec::claim(arena.node_base() + 1, arena.len() as u32)
-            } else {
-                let mut slots = StoreVec::with_capacity(arena.len());
-                slots.resize(arena.len(), NodeSlot::default());
-                slots
-            },
+            base,
+            slots: vec![NodeSlot::default(); len as usize],
+            words,
         }
     }
 

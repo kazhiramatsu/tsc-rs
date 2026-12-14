@@ -5,8 +5,9 @@
 // dependency of their own on it.
 #[doc(hidden)]
 pub use tsc_arena as __arena;
+pub use tsc_arena::HeaderOrBox;
 
-pub use tsc_store::record_lists::{OptionalBoxSlice, PackedBox, ThinBoxSlice};
+pub use tsc_store::record_lists::{OptionalBoxSlice, PackedBox, ThinArcSlice, ThinBoxSlice};
 pub use tsc_store::{
     process_memory_bytes, resident_vec_tail_bytes, InlineList, InlineOrBox, InlineOrShared,
     InlineOrSharedView,

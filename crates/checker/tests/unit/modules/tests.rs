@@ -68,6 +68,11 @@ fn alias_reference_marks_are_separate_and_follow_use_sites() {
         "a direct identifier use marks both reference channels"
     );
     assert_eq!(
+        internal_import_reference_state("function f(A: number) { return A; }", &options),
+        (false, false),
+        "a shadowing local does not mark the import"
+    );
+    assert_eq!(
         internal_import_reference_state("", &options),
         (false, false),
         "a declaration alone marks neither channel"

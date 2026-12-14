@@ -197,9 +197,9 @@ const REGION_BYTES: usize = 1 << 38;
 /// The regions the reservation holds. A record type names its region with
 /// [`StoreRecord::REGION`]; regions 8 and 9 hold the name table
 /// ([`names`]), region 12 the trees' literal texts ([`texts`]), region 13 the
-/// node records' tails ([`tails`]). Region 14 holds frozen elements; 15..40
+/// node records' tails ([`tails`]). Region 14 holds frozen elements; 15..41
 /// are B-3's typed records and scratch words (see [`claimed`], [`recycle`]),
-/// 37..40 the declaration items and the flow nodes and items.
+/// 37..41 the declaration items, flow nodes and items, and bound node symbols.
 /// Two further regions belong only to the store unit-test binary.
 const REGIONS: usize = claimed::RECORD_REGION_END + 2 * cfg!(test) as usize;
 
@@ -249,8 +249,9 @@ const fn address<T: StoreRecord>(position: u32) -> usize {
 
 /// The record at `position`.
 ///
-/// `position` lies in a range published by a live [`StoreVec`] (see the crate
-/// documentation).
+/// `position` lies in a range published by a live [`StoreVec`] or in a
+/// shared, read-only edge group of [`StoreVec::claim_complete_groups`]
+/// (see the crate documentation).
 #[inline(always)]
 pub fn get<T: StoreRecord>(position: u32) -> &'static T {
     debug_assert!(reserved(), "a store read before any publication");
@@ -706,6 +707,26 @@ impl<T: StoreRecord> StoreVec<T> {
         );
         list.len = len as usize;
         list.placement = Placement::Published;
+        list
+    }
+
+    /// One directory entry per group of `width` underlying identities.
+    /// As for `claim`, the caller must hold the exclusive lease on the
+    /// underlying range. Only groups entirely within it have a writer.
+    /// A group straddling its boundary cannot be owned by *any* other
+    /// live range either. Back that slot for readers, leaving its
+    /// contents zero. It is never included in this owner's mutable
+    /// slice or in its scrub and retirement spans.
+    pub fn claim_complete_groups(first: u32, len: u32, width: u32) -> Self {
+        let end = first.checked_add(len).expect("identity range overflow");
+        let whole = first.div_ceil(width);
+        let low = first / width;
+        let high = end.div_ceil(width);
+        let list = Self::claim(whole, (end / width).saturating_sub(whole));
+        system::commit(
+            address::<T>(low),
+            (high - low) as usize * std::mem::size_of::<T>(),
+        );
         list
     }
 

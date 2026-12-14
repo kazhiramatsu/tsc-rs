@@ -1868,7 +1868,7 @@ fn get_error_span_for_arrow_function(
 }
 
 /// tsc isFunctionLikeKind (_tsc.js 12018) + isFunctionLikeDeclarationKind.
-pub fn is_function_like_kind(kind: SyntaxKind) -> bool {
+pub const fn is_function_like_kind(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::MethodSignature
@@ -1883,7 +1883,7 @@ pub fn is_function_like_kind(kind: SyntaxKind) -> bool {
 }
 
 /// tsc isFunctionLikeDeclarationKind (_tsc.js 12004).
-pub fn is_function_like_declaration_kind(kind: SyntaxKind) -> bool {
+pub const fn is_function_like_declaration_kind(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::FunctionDeclaration

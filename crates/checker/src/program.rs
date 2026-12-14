@@ -11,7 +11,7 @@
 //! Checker transient symbols use the tagged high half of `SymbolId`.
 
 use rustc_hash::FxHashMap as HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use tsc_binder::{BindData, Binder, Symbol, SymbolArena, SymbolId, SymbolTable};
@@ -917,6 +917,18 @@ enum ProgramEntry<'a> {
 #[derive(Default)]
 pub(crate) struct WalkLocals<'a>(Option<Option<&'a HashMap<NodeId, SymbolTable>>>);
 
+/// Routes for the most recent scopes, shared by name walks of a checker.
+/// Only an owned document can lend a table for the program lifetime.
+pub(crate) struct RecentScopes<'a> {
+    slots: [Option<(NodeId, &'a SymbolTable)>; 64],
+}
+
+impl Default for RecentScopes<'_> {
+    fn default() -> Self {
+        Self { slots: [None; 64] }
+    }
+}
+
 /// A scope's symbol table for a lookup that also drives the checker:
 /// borrowed for the program lifetime from a program-owned document, shared
 /// when the table lives behind an `Arc` (module exports, the globals), and
@@ -1062,13 +1074,9 @@ pub struct ProgramBinder<'a> {
     node_owners: Arc<[ArenaOwner]>,
     /// Persistent symbol intervals in identity allocation order.
     symbol_owners: Arc<[ArenaOwner]>,
-    /// A hint into immutable intervals, checked on every lookup. Relaxed
-    /// atomics preserve shared-read safety without ordering any other state.
-    symbol_owner_hint: AtomicUsize,
-    /// Direct id → file routing for nodes and persistent symbols: one load
-    /// instead of a hinted interval search (tsc carries object identity).
+    /// Direct node-to-file routing. Published symbol reads use the
+    /// store directly and only the checked APIs need a symbol interval.
     node_files: DenseOwners,
-    symbol_files: DenseOwners,
     /// Room placement changes physical source order. Its cold identity
     /// tie-breakers retain the creation order of the ordinary bind passes.
     direct_symbol_rooms: bool,
@@ -1102,13 +1110,12 @@ const NO_OWNER: u32 = u32::MAX;
 const OWNER_PAGE_SHIFT: u32 = 8;
 
 /// Immutable identity ownership for one ordered Program membership. Cached
-/// by the snapshot; checker-local symbols and lookup hints remain private.
+/// by the snapshot. Checker-local symbols remain private.
 #[derive(Clone, Debug)]
 struct ProgramOwnerRoutes {
     node_owners: Arc<[ArenaOwner]>,
     symbol_owners: Arc<[ArenaOwner]>,
     node_files: DenseOwners,
-    symbol_files: DenseOwners,
     direct_symbol_rooms: bool,
 }
 
@@ -1174,7 +1181,6 @@ impl ProgramOwnerRoutes {
         }
 
         let node_files = DenseOwners::build(Arc::clone(&node_owners));
-        let symbol_files = DenseOwners::build(Arc::clone(&symbol_owners));
         let direct_symbol_rooms = file_entries.iter().any(|entry| {
             entry
                 .data()
@@ -1193,7 +1199,6 @@ impl ProgramOwnerRoutes {
             node_owners,
             symbol_owners,
             node_files,
-            symbol_files,
             direct_symbol_rooms,
         })
     }
@@ -1201,10 +1206,8 @@ impl ProgramOwnerRoutes {
     fn add_memory_usage(&self, usage: &mut tsc_diagnostics::MemoryUsage) {
         usage.arc("checker owner indexes", &self.node_owners);
         usage.arc("checker owner indexes", &self.symbol_owners);
-        for index in [&self.node_files, &self.symbol_files] {
-            usage.arc("checker owner indexes", &index.owners);
-            usage.arc("checker owner indexes", &index.pages);
-        }
+        usage.arc("checker owner indexes", &self.node_files.owners);
+        usage.arc("checker owner indexes", &self.node_files.pages);
     }
 }
 
@@ -1238,24 +1241,6 @@ impl DenseOwners {
             first_page,
             pages,
             owners,
-        }
-    }
-
-    /// The index (into the interval list the table was built from) of the
-    /// interval owning `id`.
-    #[inline]
-    fn lookup_index(&self, id: u32) -> Option<usize> {
-        let page = (id >> OWNER_PAGE_SHIFT).checked_sub(self.first_page)? as usize;
-        let mut index = *self.pages.get(page)? as usize;
-        loop {
-            let owner = self.owners.get(index)?;
-            if id < owner.start {
-                return None;
-            }
-            if id < owner.end {
-                return Some(index);
-            }
-            index += 1;
         }
     }
 
@@ -1354,7 +1339,6 @@ impl<'a> ProgramBinder<'a> {
             std::mem::take(&mut self.node_owners),
             std::mem::take(&mut self.symbol_owners),
             std::mem::take(&mut self.node_files),
-            std::mem::take(&mut self.symbol_files),
         )
     }
 
@@ -1458,7 +1442,6 @@ impl<'a> ProgramBinder<'a> {
             node_owners,
             symbol_owners,
             node_files,
-            symbol_files,
             direct_symbol_rooms,
         } = routes;
         let sources = file_entries.iter().map(ProgramEntry::source).collect();
@@ -1468,9 +1451,7 @@ impl<'a> ProgramBinder<'a> {
             file_facts,
             node_owners,
             symbol_owners,
-            symbol_owner_hint: AtomicUsize::new(0),
             node_files,
-            symbol_files,
             direct_symbol_rooms,
             symbol_creation_bases: OnceLock::new(),
             tables,
@@ -1652,32 +1633,6 @@ impl<'a> ProgramBinder<'a> {
         (id < owners[index].end).then_some(index)
     }
 
-    #[inline]
-    fn owner_of_symbol(&self, id: SymbolId) -> Result<usize, ()> {
-        if id.index() & TRANSIENT_SYMBOL_BIT != 0 {
-            return Err(());
-        }
-        let hint = self.symbol_owner_hint.load(Ordering::Relaxed);
-        if let Some(owner) = self.symbol_owners.get(hint) {
-            if owner.start <= id.index() && id.index() < owner.end {
-                return Ok(owner.file);
-            }
-        }
-        let index = if self.symbol_files.is_empty() {
-            Self::try_owner_index(&self.symbol_owners, id.index())
-        } else {
-            self.symbol_files.lookup_index(id.index())
-        }
-        .unwrap_or_else(|| {
-            panic!(
-                "persistent SymbolId {} is outside every program arena",
-                id.index()
-            )
-        });
-        self.symbol_owner_hint.store(index, Ordering::Relaxed);
-        Ok(self.symbol_owners[index].file)
-    }
-
     /// The file whose bind created the persistent symbol `id`; `None` for a
     /// checker's (transient) symbol.
     pub fn file_index_of_symbol(&self, id: SymbolId) -> Option<usize> {
@@ -1763,7 +1718,7 @@ impl<'a> ProgramBinder<'a> {
     #[inline]
     pub fn symbol(&self, id: SymbolId) -> &Symbol {
         if id.index() & TRANSIENT_SYMBOL_BIT != 0 {
-            return self.transient.symbol(id);
+            return self.transient.transient_symbol(id);
         }
         tsc_binder::published_symbol(id)
     }
@@ -1790,13 +1745,28 @@ impl<'a> ProgramBinder<'a> {
     /// CheckerState).
     /// tsrs-native: mutable arena routing required by Rust ownership;
     /// tsc mutates Symbol objects directly.
+    #[inline]
     pub fn symbol_mut(&mut self, id: SymbolId) -> &mut Symbol {
-        match self.owner_of_symbol(id) {
-            Ok(file) => unreachable!(
-                "file-binder symbol {id:?} (file {file}) mutated post-bind —                  mergeSymbol clones non-transient targets and the mergedSymbols                  map lives on CheckerState"
-            ),
-            Err(()) => self.transient.symbol_mut(id),
+        if id.index() & TRANSIENT_SYMBOL_BIT == 0 {
+            self.reject_persistent_write(id);
         }
+        self.transient.symbol_mut(id)
+    }
+
+    /// A file number is needed only to diagnose an invalid write.
+    #[cold]
+    fn reject_persistent_write(&self, id: SymbolId) -> ! {
+        let file = self.file_index_of_symbol(id).unwrap_or_else(|| {
+            panic!(
+                "persistent SymbolId {} is outside every program arena",
+                id.index()
+            )
+        });
+        unreachable!(
+            "file-binder symbol {id:?} (file {file}) mutated post-bind — \
+             mergeSymbol clones non-transient targets and the mergedSymbols \
+             map lives on CheckerState"
+        )
     }
 
     /// A declaration list of `nodes` for a checker symbol (issued by the
@@ -1808,7 +1778,7 @@ impl<'a> ProgramBinder<'a> {
     /// Give the checker symbol `symbol` the declaration list `nodes`.
     pub fn set_declarations_from(&mut self, symbol: SymbolId, nodes: &[NodeId]) {
         debug_assert!(
-            self.owner_of_symbol(symbol).is_err(),
+            symbol.index() & TRANSIENT_SYMBOL_BIT != 0,
             "{symbol:?} is a file symbol"
         );
         self.transient.set_declarations_from(symbol, nodes);
@@ -1817,7 +1787,7 @@ impl<'a> ProgramBinder<'a> {
     /// Append `declaration` to the checker symbol `symbol`'s list.
     pub fn push_declaration(&mut self, symbol: SymbolId, declaration: NodeId) {
         debug_assert!(
-            self.owner_of_symbol(symbol).is_err(),
+            symbol.index() & TRANSIENT_SYMBOL_BIT != 0,
             "{symbol:?} is a file symbol"
         );
         self.transient.push_declaration(symbol, declaration);
@@ -1826,7 +1796,7 @@ impl<'a> ProgramBinder<'a> {
     /// Append `declarations` to the checker symbol `symbol`'s list.
     pub fn extend_declarations(&mut self, symbol: SymbolId, declarations: &[NodeId]) {
         debug_assert!(
-            self.owner_of_symbol(symbol).is_err(),
+            symbol.index() & TRANSIENT_SYMBOL_BIT != 0,
             "{symbol:?} is a file symbol"
         );
         self.transient.extend_declarations(symbol, declarations);
@@ -1854,6 +1824,12 @@ impl<'a> ProgramBinder<'a> {
             .alloc(flags | SymbolFlags::TRANSIENT, escaped_name)
     }
 
+    #[inline]
+    pub(crate) fn create_instantiated_symbol(&mut self, original: SymbolId) -> SymbolId {
+        let symbol = self.symbol(original).instantiated();
+        self.transient.alloc_symbol(symbol)
+    }
+
     /// tsc container.locals of a scope-owning node.
     /// tsrs-native: binder-table projection for tsc's direct
     /// `container.locals` property access.
@@ -1879,14 +1855,25 @@ impl<'a> ProgramBinder<'a> {
     /// resolution asks at every enclosing function, block and module of
     /// every name it resolves). A legacy borrowed-binder entry (unit-test
     /// callers) owns its bind data and is asked scope by scope.
+    #[inline(always)]
     pub(crate) fn locals_of_in_walk(
         &self,
         scope: NodeId,
+        recent: &mut RecentScopes<'a>,
         walk: &mut WalkLocals<'a>,
     ) -> Option<&SymbolTable> {
         if !tsc_binder::published_has_locals(scope) {
             self.debug_assert_no_locals(scope);
             return None;
+        }
+        let slot = &mut recent.slots[scope.position() as usize % recent.slots.len()];
+        if let Some((saved, locals)) = *slot {
+            if saved == scope {
+                debug_assert!(self
+                    .locals_of(scope)
+                    .is_some_and(|routed| std::ptr::eq(locals, routed)));
+                return Some(locals);
+            }
         }
         let tables = *walk.0.get_or_insert_with(|| {
             match &self.file_entries[self.file_index_of_node(scope)] {
@@ -1900,20 +1887,16 @@ impl<'a> ProgramBinder<'a> {
         let Some(tables) = tables else {
             return self.locals_of(scope);
         };
-        let locals = Some(
-            tables
-                .get(&scope)
-                .unwrap_or(&tsc_binder::EMPTY_SYMBOL_TABLE),
-        );
+        let locals = tables
+            .get(&scope)
+            .unwrap_or(&tsc_binder::EMPTY_SYMBOL_TABLE);
         debug_assert!(
-            match (locals, self.locals_of(scope)) {
-                (Some(kept), Some(routed)) => std::ptr::eq(kept, routed),
-                (None, None) => true,
-                _ => false,
-            },
+            self.locals_of(scope)
+                .is_some_and(|routed| std::ptr::eq(locals, routed)),
             "{scope:?} lies in another file than the walk's first scope"
         );
-        locals
+        *slot = Some((scope, locals));
+        Some(locals)
     }
 
     /// The binder sets `HAS_LOCALS` wherever it creates a locals table; a
@@ -1981,7 +1964,15 @@ impl<'a> ProgramBinder<'a> {
     /// `node.symbol` property access.
     #[inline(always)]
     pub fn node_symbol(&self, node: NodeId) -> Option<SymbolId> {
-        tsc_binder::published_node_symbol(node)
+        tsc_binder::published_node_symbol(node).unwrap_or_else(|_| self.symbol_at_file_edge(node))
+    }
+
+    // At a source boundary a directory word may straddle two files.
+    // Only the owner can read its own partial word.
+    #[inline(never)]
+    fn symbol_at_file_edge(&self, node: NodeId) -> Option<SymbolId> {
+        let file = self.try_file_index_of_node(node)?;
+        self.file(file).node_symbol.get(&node).copied()
     }
 
     /// The binder's mutable node-flags view (ContainsThis etc.).
@@ -2076,10 +2067,8 @@ impl ProgramBinder<'_> {
         usage.vec("checker program projections", &self.file_facts);
         usage.arc("checker owner indexes", &self.node_owners);
         usage.arc("checker owner indexes", &self.symbol_owners);
-        for index in [&self.node_files, &self.symbol_files] {
-            usage.arc("checker owner indexes", &index.owners);
-            usage.arc("checker owner indexes", &index.pages);
-        }
+        usage.arc("checker owner indexes", &self.node_files.owners);
+        usage.arc("checker owner indexes", &self.node_files.pages);
     }
 }
 

@@ -402,49 +402,37 @@ impl<'a> CheckerState<'a> {
         &mut self,
         name: NodeId,
     ) -> CheckResult<TypeId> {
-        match self.data_of(name) {
-            NodeData::PrivateIdentifier(_) => Ok(self.tables.intrinsics.never),
-            NodeData::NumericLiteral(data) => {
+        match_record!(self.record_of(name), {
+            as_private_identifier(_) => Ok(self.tables.intrinsics.never),
+            as_numeric_literal(data) => {
                 let value = crate::annotate::parse_numeric_literal_text(self.text_utf8(data.text))?;
                 Ok(self.tables.get_number_literal_type(value))
-            }
-            NodeData::ComputedPropertyName(_) => {
+            },
+            as_computed_property_name(_) => {
                 let ty = self.check_computed_property_name(name)?;
                 Ok(self.regular_type_of_literal_type(ty))
-            }
-            NodeData::Identifier(data) => {
-                Ok(self
-                    .tables
-                    .get_string_literal_type(tsc_syntax::unescape_leading_underscores(
-                        data.escaped_text.identifier_text(),
-                    )))
-            }
-            NodeData::StringLiteral(data) => {
-                let text = self.text_js(data.text).to_owned();
-                Ok(self.tables.get_string_literal_type(&text))
-            }
-            NodeData::NoSubstitutionTemplateLiteral(data) => {
-                let text = self.text_js(data.text).to_owned();
-                Ok(self.tables.get_string_literal_type(&text))
-            }
+            },
+            as_identifier(data) => Ok(self.tables.get_string_literal_type(data.escaped_text.unescape())),
+            as_string_literal(data) => Ok(self.tables.get_string_literal_type(self.text_js(data.text))),
+            as_no_substitution_template_literal(data) => Ok(self.tables.get_string_literal_type(self.text_js(data.text))),
             // tsgo GetPropertyNameForPropertyNameNode names a JSX attribute
             // `ns:name` by its text (ast/utilities.go:3205-3209).
-            NodeData::JsxNamespacedName(_) => {
+            as_jsx_namespaced_name(_) => {
                 let text = self.jsx_attribute_name_text(name);
                 Ok(self.tables.get_string_literal_type(&text))
-            }
+            },
             // tsgo's reparser names the property signature it makes of a
             // nested `@param options.x`/`@property` tag by the rightmost
             // identifier (reparseJSDocTypeLiteral); the written qualified
             // name is no expression to check (ESLint's `lintText` reported
             // its `options` "possibly undefined" from a rest element's
             // omitted keys).
-            NodeData::QualifiedName(data) => {
+            as_qualified_name(data) => {
                 let right = data
                     .right
                     .expect("parser invariant: a qualified name has a right");
                 self.get_literal_type_from_property_name(right)
-            }
+            },
             // isExpression(name) tail (61979-61981): remaining name
             // kinds (BigIntLiteral et al) check as expressions; true
             // non-expressions bottom out in checkExpression's own
@@ -453,8 +441,8 @@ impl<'a> CheckerState<'a> {
             _ => {
                 let ty = self.check_expression(name, tsc_types::CheckMode::NORMAL)?;
                 Ok(self.regular_type_of_literal_type(ty))
-            }
-        }
+            },
+        })
     }
 
     /// tsc-port: isKeyTypeIncluded @6.0.3

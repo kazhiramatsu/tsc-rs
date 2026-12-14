@@ -466,6 +466,13 @@ impl<K: Copy + Eq + std::hash::Hash, V: Default + PartialEq> SparseLinks<K, V> {
 }
 
 impl<K, V> SparseLinks<K, V> {
+    /// Whether every identity reads the default. An explicit default can
+    /// keep a slot occupied, so only an empty map proves this cheaply.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
     /// Entries and table bytes (memory accounting; heap owned by the values
     /// is not included).
     fn memory_usage(&self) -> (usize, usize) {
@@ -776,7 +783,7 @@ impl OuterTypeParameters {
     fn get(&mut self, declaration: NodeId) -> Option<tsc_types::TypeListId> {
         let slot = self
             .slots
-            .get_mut(declaration.index() as usize % Self::SLOTS)?;
+            .get_mut(declaration.position() as usize % Self::SLOTS)?;
         if let Some((key, list)) = *slot {
             if key == declaration {
                 return Some(list);
@@ -792,7 +799,7 @@ impl OuterTypeParameters {
         if self.slots.is_empty() {
             self.slots = vec![None; Self::SLOTS];
         }
-        self.slots[declaration.index() as usize % Self::SLOTS] = Some((declaration, list));
+        self.slots[declaration.position() as usize % Self::SLOTS] = Some((declaration, list));
     }
 
     fn memory_usage(&self) -> (usize, usize) {
@@ -980,6 +987,27 @@ struct PersistentSymbolLinks {
 }
 
 const _: () = assert!(std::mem::size_of::<PersistentSymbolLinks>() == 12);
+
+/// Recent resolved value types of binder symbols. A hit avoids both
+/// levels of the paged table. Every persistent write goes through
+/// `update_symbol_type`, which records the result or clears the slot.
+#[derive(Debug)]
+struct RecentSymbolTypes(Box<[Option<(SymbolId, TypeId)>; Self::SLOTS]>);
+
+impl RecentSymbolTypes {
+    const SLOTS: usize = 1024;
+
+    #[inline]
+    fn slot(id: SymbolId) -> usize {
+        id.position() as usize % Self::SLOTS
+    }
+}
+
+impl Default for RecentSymbolTypes {
+    fn default() -> Self {
+        Self(Box::new([None; Self::SLOTS]))
+    }
+}
 
 /// A common symbol's cached type, or a request to finish the query using
 /// the sparse persistent page directory.
@@ -1383,6 +1411,41 @@ pub struct MappedTypeLinks {
     pub modifiers: LinkSlot<TypeId>,
 }
 
+/// Recent answers in one of the two apparent-type tables. Only positive
+/// reads populate the slots. Every write also installs the latest answer,
+/// including the outer completion of a re-entrant intersection query.
+#[derive(Debug)]
+struct RecentApparentTypes(Box<[Option<(TypeId, TypeId)>; Self::SLOTS]>);
+
+impl Default for RecentApparentTypes {
+    fn default() -> Self {
+        Self(Box::new([None; Self::SLOTS]))
+    }
+}
+
+impl RecentApparentTypes {
+    const SLOTS: usize = 128;
+
+    #[inline]
+    fn lookup(&mut self, id: TypeId, values: &SparseMemo<TypeId, TypeId>) -> Option<TypeId> {
+        let slot = &mut self.0[id.position() as usize % Self::SLOTS];
+        if let Some((key, value)) = *slot {
+            if key == id {
+                debug_assert_eq!(values.resolved(id), Some(value));
+                return Some(value);
+            }
+        }
+        let value = values.resolved(id)?;
+        *slot = Some((id, value));
+        Some(value)
+    }
+
+    #[inline]
+    fn set(&mut self, id: TypeId, value: TypeId) {
+        self.0[id.position() as usize % Self::SLOTS] = Some((id, value));
+    }
+}
+
 /// The type links that few types set. Four mapped-type slots share a record
 /// because they are resolved for the same types.
 #[derive(Debug, Default)]
@@ -1689,6 +1752,7 @@ impl LinksTables {
             assert!(!std::mem::needs_drop::<PersistentSymbolLinks>());
         }
         drop(std::mem::take(&mut self.node));
+        self.recent_symbol_types.0.fill(None);
         drop(std::mem::take(&mut self.persistent_symbols));
     }
 
@@ -1718,7 +1782,11 @@ impl LinksTables {
         [
             ("links: node (NodeLinks)", node.0, node.1),
             ("links: node sparse fields", node_cold.0, node_cold.1),
-            ("links: persistent symbol", persistent.0, persistent.1),
+            (
+                "links: persistent symbol",
+                persistent.0,
+                persistent.1 + std::mem::size_of_val(&*self.recent_symbol_types.0),
+            ),
             (
                 "links: transient symbol (SymbolLinks)",
                 transient.0,
@@ -1726,7 +1794,13 @@ impl LinksTables {
             ),
             ("links: symbol sparse fields", symbol_cold.0, symbol_cold.1),
             ("links: type (TypeLinks)", ty.0, ty.1),
-            ("links: type sparse fields", type_cold.0, type_cold.1),
+            (
+                "links: type sparse fields",
+                type_cold.0,
+                type_cold.1
+                    + std::mem::size_of_val(&*self.recent_mapped.0)
+                    + std::mem::size_of_val(&*self.recent_intersection.0),
+            ),
         ]
     }
 }
@@ -1800,10 +1874,9 @@ const REGION_SYMBOL_CHUNKS: usize = REGION_SYMBOL_RECORDS.div_ceil(SYMBOL_CHUNK_
 /// indices 34 million.
 const DENSE_PAGES: usize = 1 << 18;
 
-/// Links of a checker's own types, by type index: a checker's type ids are
-/// dense from zero, so the records sit in one vector (an unwritten record
-/// in range is the default, tsc's unset fields) and a read is a bounds
-/// check and a load.
+/// Links of a checker's own types, indexed by the nonzero word of a
+/// TypeId, just like the types themselves. The unused first record saves
+/// a subtraction on each probe. Unwritten records have tsc's unset fields.
 #[derive(Debug, Default)]
 struct DenseLinks<T> {
     records: Vec<T>,
@@ -1812,13 +1885,13 @@ struct DenseLinks<T> {
 impl<T: Default> DenseLinks<T> {
     #[inline]
     fn get(&self, id: TypeId) -> Option<&T> {
-        self.records.get(id.index() as usize)
+        self.records.get(id.position() as usize)
     }
 
     /// The record for `id`, grown on the first write past the end.
     #[inline]
     fn slot(&mut self, id: TypeId) -> &mut T {
-        let index = id.index() as usize;
+        let index = id.position() as usize;
         // A record a push: a new type adds one, and a fill of a run goes
         // through a memset call even for one record.
         while self.records.len() <= index {
@@ -1828,7 +1901,8 @@ impl<T: Default> DenseLinks<T> {
     }
 
     fn reserve(&mut self, additional: usize) {
-        self.records.reserve(additional);
+        let first = self.records.is_empty() && additional != 0;
+        self.records.reserve(additional + usize::from(first));
     }
 
     /// Records and their bytes (memory accounting). The vector is reserved
@@ -1836,7 +1910,7 @@ impl<T: Default> DenseLinks<T> {
     /// length.
     fn memory_usage(&self) -> (usize, usize) {
         (
-            self.records.len(),
+            self.records.len().saturating_sub(1),
             self.records.len() * std::mem::size_of::<T>(),
         )
     }
@@ -2661,10 +2735,21 @@ impl PagedTable<NodeId, NodeLinks> {
     }
 }
 
+/// The two property caches share a key. Their symbols can still differ
+/// when an augmented lookup runs first or a partial property is found.
+#[derive(Debug, Default)]
+struct UnionProperties {
+    augmented: Option<SymbolId>,
+    plain: Option<SymbolId>,
+}
+
 #[derive(Debug, Default)]
 pub struct LinksTables {
     /// Invalidates shortcuts that retained resolved member tables across a base-cycle reset or abort.
     pub(crate) members_reset_epoch: u64,
+    /// A resolved slot can change by retraction or by replacing a temporary
+    /// table. Either invalidates a retained MembersId during a property walk.
+    pub(crate) members_change_epoch: u64,
     /// The final last-assignment positions of the symbols asked most
     /// recently ([`LastAssignmentFront`]).
     last_assignment_front: LastAssignmentFront,
@@ -2674,6 +2759,7 @@ pub struct LinksTables {
     node: PagedTable<NodeId, NodeLinks>,
     /// The links of the binder's symbols (see [`PersistentSymbolLinks`]).
     persistent_symbols: PagedTable<PersistentSymbol, PersistentSymbolLinks>,
+    recent_symbol_types: RecentSymbolTypes,
     /// The links of this checker's transient symbols, by their dense
     /// position: one bounds check and one load, no index pages. Every
     /// transient symbol gets links, so the table is dense; it grows on the
@@ -2690,6 +2776,8 @@ pub struct LinksTables {
     node_cold: NodeLinksCold,
     symbol_cold: SymbolLinksCold,
     type_cold: TypeLinksCold,
+    recent_mapped: RecentApparentTypes,
+    recent_intersection: RecentApparentTypes,
     // Immutable default records answered by the borrowed `read_*` accessors
     // on a miss (tsc's "links object with no fields yet"). Built once with
     // the table so a miss never constructs and drops a full record; they are
@@ -2703,13 +2791,8 @@ pub struct LinksTables {
     /// entry state; the enclosing non-speculative call frame owns the
     /// permanent call-node publication.
     speculative_resolved_signature_writes: Vec<(u32, NodeId, LinkSlot<crate::state::SignatureId>)>,
-    /// tsc unionType.propertyCache / propertyCacheWithoutObjectFunctionPropertyAugment
-    /// (getUnionOrIntersectionProperty 59246) — a monotone cache, not a
-    /// one-write slot; only successful synthesis is cached, like tsc.
-    /// Private since m4-review B10: the write goes through
-    /// set_union_property (speculation assert).
-    // Tuple keys remain owned: byte borrowing cannot query a heterogeneous tuple.
-    union_property_cache: HashMap<(TypeId, EscapedName, bool), SymbolId>,
+    /// Successful property synthesis for unions and intersections.
+    union_property_cache: HashMap<(TypeId, EscapedName), UnionProperties>,
     /// tsc type-alias links.instantiations (getDeclaredTypeOfTypeAlias
     /// 57417 seed + getTypeAliasInstantiation 60271), keyed by
     /// getTypeListId + getAliasId — a monotone cache like tsc's map.
@@ -2718,12 +2801,53 @@ pub struct LinksTables {
     /// object plus getTypeListId/getAliasId. Writes happen only after
     /// a complete result; a re-entrant outer evaluation may replace
     /// the inner complete result, matching Map.set.
-    conditional_instantiations: HashMap<ConditionalInstantiationKey, TypeId>,
+    conditional_instantiations: ConditionalInstantiations,
 }
 
 /// A conditional root's instantiation key: tsc's `"C"` prefix of the
 /// constraint face, then getTypeListId and getAliasId as one value.
 type ConditionalInstantiationKey = (ConditionalRootId, bool, tsc_types::InstantiationKey);
+
+/// The common case has only two identities and the constraint face. Keep
+/// its entries at twelve bytes. A key has exactly one home, including
+/// when seeding a new root or replacing an earlier result.
+#[derive(Debug, Default)]
+struct ConditionalInstantiations {
+    plain: HashMap<(u32, tsc_types::TypeListId), TypeId>,
+    full: HashMap<ConditionalInstantiationKey, TypeId>,
+}
+
+impl ConditionalInstantiations {
+    #[inline]
+    fn plain_key(
+        (root, for_constraint, key): ConditionalInstantiationKey,
+    ) -> Option<(u32, tsc_types::TypeListId)> {
+        (key.alias_symbol.is_none()
+            && key.alias_arguments.is_none()
+            && !key.single_signature
+            && root.index() < (1 << 31))
+            .then_some((
+                (root.index() << 1) | u32::from(for_constraint),
+                key.arguments,
+            ))
+    }
+
+    #[inline]
+    fn get(&self, key: ConditionalInstantiationKey) -> Option<TypeId> {
+        match Self::plain_key(key) {
+            Some(plain) => self.plain.get(&plain),
+            None => self.full.get(&key),
+        }
+        .copied()
+    }
+
+    fn insert(&mut self, key: ConditionalInstantiationKey, value: TypeId) {
+        match Self::plain_key(key) {
+            Some(plain) => self.plain.insert(plain, value),
+            None => self.full.insert(key, value),
+        };
+    }
+}
 
 impl LinksTables {
     /// A node's resolved symbol and where a later read finds it: a full
@@ -2888,28 +3012,50 @@ impl LinksTables {
         read(&self.symbol(id))
     }
 
-    /// Read a value type without entering the sparse page lookup. Its caller
-    /// can finish a far query out of line, keeping the common hit small.
-    #[inline]
-    pub(crate) fn lookup_symbol_type(&self, symbol: SymbolId) -> SymbolTypeLookup {
+    /// Transient types have a direct index. Most persistent reads hit
+    /// the recent set. Keep the page walk outside both of these paths.
+    #[inline(always)]
+    pub(crate) fn lookup_symbol_type(&mut self, symbol: SymbolId) -> SymbolTypeLookup {
         perf::bump(PerfCounter::LinksSymbolReads);
-        let cached = if let Some(index) = transient_index(symbol) {
-            self.transient_symbols
-                .get(index)
-                .and_then(|links| links.type_of_symbol.resolved())
-        } else {
-            let id = PersistentSymbol(symbol).dense_index();
-            let page_index = id >> PAGE_SHIFT;
-            if page_index >= DENSE_PAGES {
-                return SymbolTypeLookup::Far;
+        if let Some(index) = transient_index(symbol) {
+            return SymbolTypeLookup::Common(
+                self.transient_symbols
+                    .get(index)
+                    .and_then(|links| links.type_of_symbol.resolved()),
+            );
+        }
+        let slot = RecentSymbolTypes::slot(symbol);
+        if let Some((tag, ty)) = self.recent_symbol_types.0[slot] {
+            if tag == symbol {
+                debug_assert_eq!(
+                    self.persistent_symbols
+                        .get(PersistentSymbol(symbol))
+                        .and_then(|links| links.type_of_symbol.resolved()),
+                    Some(ty)
+                );
+                return SymbolTypeLookup::Common(Some(ty));
             }
-            let table = &self.persistent_symbols;
-            let page = table.index.get(page_index).and_then(Option::as_deref);
-            table
-                .get_from_page(id, page)
-                .and_then(|links| links.type_of_symbol.resolved())
-        };
-        SymbolTypeLookup::Common(cached)
+        }
+        self.lookup_paged_symbol_type(symbol)
+    }
+
+    #[inline(never)]
+    fn lookup_paged_symbol_type(&mut self, symbol: SymbolId) -> SymbolTypeLookup {
+        let id = PersistentSymbol(symbol).dense_index();
+        let page_index = id >> PAGE_SHIFT;
+        if page_index >= DENSE_PAGES {
+            return SymbolTypeLookup::Far;
+        }
+        let table = &self.persistent_symbols;
+        let page = table.index.get(page_index).and_then(Option::as_deref);
+        let ty = table
+            .get_from_page(id, page)
+            .and_then(|links| links.type_of_symbol.resolved());
+        if let Some(ty) = ty {
+            let slot = RecentSymbolTypes::slot(symbol);
+            self.recent_symbol_types.0[slot] = Some((symbol, ty));
+        }
+        SymbolTypeLookup::Common(ty)
     }
 
     /// Check flags exist only on transient symbols. Selecting them directly
@@ -3046,16 +3192,23 @@ impl LinksTables {
         }
     }
 
-    /// `links.type` of any symbol, for writing.
+    /// Apply a single slot write. A later lookup can use the resolved
+    /// value immediately, even on the first read after publication.
     #[inline]
-    fn symbol_type_mut(&mut self, id: SymbolId) -> &mut ValueSlot<TypeId> {
+    fn update_symbol_type(&mut self, id: SymbolId, write: impl FnOnce(&mut ValueSlot<TypeId>)) {
         if transient_index(id).is_some() {
-            &mut self.transient_symbol_mut(id).type_of_symbol
-        } else {
-            &mut self
-                .persistent_symbols
-                .slot(PersistentSymbol(id))
-                .type_of_symbol
+            write(&mut self.transient_symbol_mut(id).type_of_symbol);
+            return;
+        }
+        let slot = &mut self
+            .persistent_symbols
+            .slot(PersistentSymbol(id))
+            .type_of_symbol;
+        write(slot);
+        // Far ids have a distinct lookup result, even when resolved.
+        if (id.index() as usize) < DENSE_PAGES * PAGE_IDS {
+            self.recent_symbol_types.0[RecentSymbolTypes::slot(id)] =
+                slot.resolved().map(|ty| (id, ty));
         }
     }
 
@@ -3105,8 +3258,7 @@ impl LinksTables {
         key: tsc_types::InstantiationKey,
     ) -> Option<TypeId> {
         self.conditional_instantiations
-            .get(&(root, for_constraint, key))
-            .copied()
+            .get((root, for_constraint, key))
     }
 
     /// tsrs-native: read the generic-alias instantiation cache.
@@ -3310,9 +3462,10 @@ impl LinksTables {
         id: SymbolId,
         value: TypeId,
     ) {
-        let slot = self.symbol_type_mut(id);
-        note_resolving_transition(slot.is_resolving(), false);
-        *slot = LinkSlot::Resolved(value).into();
+        self.update_symbol_type(id, |slot| {
+            note_resolving_transition(slot.is_resolving(), false);
+            *slot = LinkSlot::Resolved(value).into();
+        });
     }
 
     /// tsrs-native: Rust Links-table protocol for tsc's direct mutable
@@ -3810,7 +3963,7 @@ impl LinksTables {
         id: SymbolId,
         value: LinkSlot<TypeId>,
     ) {
-        Self::write_value_slot(self.symbol_type_mut(id), value);
+        self.update_symbol_type(id, |slot| Self::write_value_slot(slot, value));
     }
 
     /// Retain a completed declaration-owned value type across completed
@@ -3824,7 +3977,7 @@ impl LinksTables {
         id: SymbolId,
         value: LinkSlot<TypeId>,
     ) {
-        Self::write_value_slot(self.symbol_type_mut(id), value);
+        self.update_symbol_type(id, |slot| Self::write_value_slot(slot, value));
     }
 
     /// tsrs-native: candidate-local contextual symbol initialization.
@@ -3839,9 +3992,10 @@ impl LinksTables {
         id: SymbolId,
         value: LinkSlot<TypeId>,
     ) {
-        let slot = self.symbol_type_mut(id);
-        note_resolving_transition(slot.is_resolving(), value.is_resolving());
-        *slot = value.into();
+        self.update_symbol_type(id, |slot| {
+            note_resolving_transition(slot.is_resolving(), value.is_resolving());
+            *slot = value.into();
+        });
     }
 
     /// tsrs-native: fresh synthetic-symbol initialization.
@@ -3850,7 +4004,7 @@ impl LinksTables {
     /// symbol. The symbol and this slot form one semantic object, so
     /// construction is safe inside a candidate trial.
     pub fn set_fresh_symbol_type(&mut self, id: SymbolId, value: LinkSlot<TypeId>) {
-        Self::write_value_slot(self.symbol_type_mut(id), value);
+        self.update_symbol_type(id, |slot| Self::write_value_slot(slot, value));
     }
 
     /// tsrs-native: links-table setter (tsc plain property write).
@@ -3866,7 +4020,7 @@ impl LinksTables {
         id: SymbolId,
         value: TypeId,
     ) {
-        *self.symbol_type_mut(id) = LinkSlot::Resolved(value).into();
+        self.update_symbol_type(id, |slot| *slot = LinkSlot::Resolved(value).into());
     }
 
     /// tsrs-native: Rust Links-table protocol for tsc's direct mutable
@@ -3961,14 +4115,37 @@ impl LinksTables {
     /// tsrs-native: getUnionOrIntersectionProperty's propertyCache
     /// read (59248).
     pub fn union_property(&self, key: &(TypeId, EscapedName, bool)) -> Option<SymbolId> {
-        self.union_property_cache.get(key).copied()
+        let &(ty, name, skip) = key;
+        let properties = self.union_property_cache.get(&(ty, name))?;
+        if skip {
+            properties.plain
+        } else {
+            properties.augmented
+        }
     }
 
-    /// tsrs-native: getUnionOrIntersectionProperty's propertyCache
-    /// write (59252) — under the speculation assert since m4-review
-    /// B10 (the payload symbol's links writes already were).
+    /// Publish only the requested variant.
     pub fn set_union_property(&mut self, key: (TypeId, EscapedName, bool), value: SymbolId) {
-        self.union_property_cache.insert(key, value);
+        let (ty, name, skip) = key;
+        let properties = self.union_property_cache.entry((ty, name)).or_default();
+        if skip {
+            properties.plain = Some(value);
+        } else {
+            properties.augmented = Some(value);
+        }
+    }
+
+    /// A complete plain property can also answer the augmented lookup,
+    /// provided that slot is still empty after recursive synthesis.
+    pub(crate) fn set_complete_plain_union_property(
+        &mut self,
+        ty: TypeId,
+        name: EscapedName,
+        value: SymbolId,
+    ) {
+        let properties = self.union_property_cache.entry((ty, name)).or_default();
+        properties.plain = Some(value);
+        properties.augmented.get_or_insert(value);
     }
 
     /// `links.uniqueESSymbolType = ...` (getESSymbolLikeTypeForNode
@@ -4476,12 +4653,25 @@ impl LinksTables {
         self.type_cold.mapped_contains_error.set(id, true);
     }
 
+    #[inline]
+    pub(crate) fn mapped_apparent_type(&mut self, id: TypeId) -> Option<TypeId> {
+        self.recent_mapped
+            .lookup(id, &self.type_cold.mapped_apparent_type)
+    }
+
+    #[inline]
+    pub(crate) fn intersection_apparent_type(&mut self, id: TypeId) -> Option<TypeId> {
+        self.recent_intersection
+            .lookup(id, &self.type_cold.intersection_apparent_type)
+    }
+
     /// tsrs-native: one-write TypeLinks setter for tsc
     /// MappedType.resolvedApparentType.
     pub fn set_mapped_apparent_type(&mut self, id: TypeId, value: TypeId) {
         self.type_cold
             .mapped_apparent_type
             .write(id, LinkSlot::Resolved(value));
+        self.recent_mapped.set(id, value);
     }
 
     pub fn set_intersection_apparent_type(&mut self, id: TypeId, value: TypeId) {
@@ -4489,6 +4679,7 @@ impl LinksTables {
         self.type_cold
             .intersection_apparent_type
             .replace(id, LinkSlot::Resolved(value));
+        self.recent_intersection.set(id, value);
     }
 
     pub fn set_uniform_union_type(&mut self, id: TypeId, value: bool) {
@@ -5094,6 +5285,7 @@ impl LinksTables {
     /// links-field access; no standalone tsc function.
     pub fn retract_type_members(&mut self, id: TypeId) {
         self.members_reset_epoch += 1;
+        self.members_change_epoch += 1;
         let slot = &mut self.ty.slot(id).resolved_members;
         assert!(
             matches!(slot.get(), LinkSlot::Resolved(_)),
@@ -5258,7 +5450,10 @@ impl LinksTables {
         // A lazy state reads as vacant here: the resolved members take
         // the slot (the lazy table's own code frees its record).
         match (slot.get(), &value) {
-            (LinkSlot::Resolved(_), LinkSlot::Resolved(_)) => *slot = value.into(),
+            (LinkSlot::Resolved(_), LinkSlot::Resolved(_)) => {
+                self.members_change_epoch += 1;
+                *slot = value.into();
+            }
             _ => Self::write_members_slot(slot, value),
         }
     }
@@ -5320,7 +5515,11 @@ impl LinksTables {
         usage.hash_map("memo: union properties", &self.union_property_cache);
         usage.hash_map(
             "memo: conditional instantiations",
-            &self.conditional_instantiations,
+            &self.conditional_instantiations.plain,
+        );
+        usage.hash_map(
+            "memo: conditional instantiations",
+            &self.conditional_instantiations.full,
         );
         usage.hash_map("memo: alias instantiations", &self.alias_instantiations);
     }

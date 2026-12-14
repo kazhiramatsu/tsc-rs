@@ -276,3 +276,40 @@ fn checker_defaults_environment_and_option_precedence_follow_tsgo() {
         }
     }
 }
+
+#[test]
+fn plain_diagnostics_use_utf16_columns_and_clamp_to_the_single_line_end() {
+    let mut sources = DiagnosticSourceMap::new();
+    let file_name = "/project/a.ts";
+    sources.insert(
+        file_name.into(),
+        TextSnapshot::new(
+            r#""😀";first;second"#,
+            tsc_diagnostics::DocumentVersion::default(),
+        ),
+    );
+    let host = FormatDiagnosticsHost::from_js_snapshots("/project".into(), &sources);
+    let diagnostic = |start, name: &str| {
+        Diagnostic::new(
+            Some(file_name.to_owned()),
+            Some(start),
+            Some(name.len() as u32),
+            MessageChain::new(&gen::Cannot_find_name_0, &[name.to_owned()]),
+        )
+    };
+    let rows = [
+        diagnostic(11, "second"),
+        diagnostic(5, "first"),
+        diagnostic(500, "end"),
+        diagnostic(5, "first"),
+    ];
+    let text = format_plain_diagnostics(&rows, &host, &sources, "/project", true, None).unwrap();
+    assert_eq!(
+        text.to_string_lossy(),
+        concat!(
+            "a.ts(1,6): error TS2304: Cannot find name 'first'.\n",
+            "a.ts(1,12): error TS2304: Cannot find name 'second'.\n",
+            "a.ts(1,18): error TS2304: Cannot find name 'end'.\n",
+        )
+    );
+}

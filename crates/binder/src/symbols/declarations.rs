@@ -4,6 +4,136 @@ use tsc_syntax::NodeId;
 /// A declaration list's element in the store (region 37).
 pub type DeclarationItem = Tagged<NodeId, DECLARATION_ITEM_REGION>;
 
+type Details = tsc_types::HeaderOrBox<NodeId, Full>;
+
+/// A symbol normally carries only its declaration list. Keep its header
+/// inline, moving it into the same allocation as the extra fields on first
+/// write. The exceptional list with more than 31 bits of length also uses
+/// the full record, without creating any member or export tables.
+#[derive(Clone)]
+pub(super) struct SymbolDetails(Details);
+
+#[derive(Clone)]
+struct Full {
+    list: Declarations,
+    extras: Option<super::SymbolExtras>,
+}
+
+impl SymbolDetails {
+    pub(super) fn new() -> Self {
+        Self(Details::inline(None, 0))
+    }
+
+    #[inline]
+    pub(super) fn declarations(&self) -> &[NodeId] {
+        match self.0.as_inline() {
+            Some((Some(node), len)) => declaration_slice(node, len),
+            Some((None, _)) => &[],
+            None => &self.0.as_boxed().unwrap().list,
+        }
+    }
+
+    #[inline]
+    pub(super) fn list(&self) -> Declarations {
+        if let Some((position, len)) = self.0.inline_words() {
+            Declarations {
+                node_or_start: NodeId::from_position(position),
+                len,
+            }
+        } else {
+            self.0.as_boxed().unwrap().list
+        }
+    }
+
+    /// Fill an empty inline list. A record with extra fields always
+    /// takes the ordinary append path, even if its list is empty.
+    #[inline]
+    pub(super) fn try_init(&mut self, node: NodeId) -> bool {
+        if !matches!(self.0.as_inline(), Some((None, 0))) {
+            return false;
+        }
+        self.0 = Details::inline(Some(node), 1);
+        true
+    }
+
+    pub(super) fn set(&mut self, list: Declarations) {
+        if let Some(full) = self.0.as_boxed_mut() {
+            full.list = list;
+        } else if list.len <= Details::MAX_COUNT {
+            self.0 = Details::inline(list.node_or_start, list.len);
+        } else {
+            self.0 = Self::overflow(list);
+        }
+    }
+
+    #[cold]
+    fn overflow(list: Declarations) -> Details {
+        Details::boxed(Full { list, extras: None })
+    }
+
+    #[inline]
+    pub(super) fn extras(&self) -> Option<&super::SymbolExtras> {
+        self.0.as_boxed()?.extras.as_ref()
+    }
+
+    /// Carry the declarations into a newly instantiated symbol.
+    /// The common inline header can be copied as one word. A full
+    /// record must leave its member and export tables behind.
+    #[inline]
+    pub(super) fn declarations_only(&self) -> Self {
+        if let Some(full) = self.0.as_boxed() {
+            let mut result = Self::new();
+            result.set(full.list);
+            return result;
+        }
+        self.clone()
+    }
+
+    pub(super) fn existing_extras_mut(&mut self) -> Option<&mut super::SymbolExtras> {
+        self.0.as_boxed_mut()?.extras.as_mut()
+    }
+
+    pub(super) fn extras_mut(&mut self) -> &mut super::SymbolExtras {
+        if self.0.as_inline().is_some() {
+            self.0 = Details::boxed(Full {
+                list: self.list(),
+                extras: Some(super::SymbolExtras::default()),
+            });
+        }
+        self.0
+            .as_boxed_mut()
+            .unwrap()
+            .extras
+            .get_or_insert_with(Default::default)
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        if let Some(full) = self.0.as_boxed() {
+            std::mem::size_of::<Full>()
+                + full.extras.as_ref().map_or(0, |extras| {
+                    extras.assignment_declaration_members.heap_bytes()
+                })
+        } else {
+            0
+        }
+    }
+}
+
+impl PartialEq for SymbolDetails {
+    fn eq(&self, other: &Self) -> bool {
+        self.declarations() == other.declarations() && self.extras() == other.extras()
+    }
+}
+
+#[inline]
+fn declaration_slice(node: &NodeId, len: u32) -> &[NodeId] {
+    match len {
+        0 => &[],
+        1 => std::slice::from_ref(node),
+        _ => slice_tagged::<NodeId, DECLARATION_ITEM_REGION>(node.index(), len),
+    }
+}
+
 /// A symbol's declarations, with a single node held in the header and longer
 /// lists in a [`DeclarationPool`]'s store span. Eight bytes and `Copy`: a
 /// symbol carrying another's declarations copies this value. A longer list
@@ -40,6 +170,14 @@ impl Declarations {
     }
 
     #[inline]
+    pub(super) fn first_node(&self) -> Option<NodeId> {
+        if self.len <= 1 {
+            return self.node_or_start;
+        }
+        self.first().copied()
+    }
+
+    #[inline]
     fn node_or_start(&self) -> NodeId {
         self.node_or_start.expect("nonempty declaration list")
     }
@@ -49,13 +187,9 @@ impl std::ops::Deref for Declarations {
     type Target = [NodeId];
     #[inline]
     fn deref(&self) -> &[NodeId] {
-        match self.len {
-            0 => &[],
-            1 => std::slice::from_ref(self.node_or_start.as_ref().expect("single declaration")),
-            _ => slice_tagged::<NodeId, DECLARATION_ITEM_REGION>(
-                self.node_or_start().index(),
-                self.len,
-            ),
+        match &self.node_or_start {
+            Some(node) => declaration_slice(node, self.len),
+            None => &[],
         }
     }
 }
@@ -279,5 +413,27 @@ impl std::fmt::Debug for DeclarationPool {
             .debug_struct("DeclarationPool")
             .field("live_bytes", &self.live_bytes())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_count_keeps_the_header_and_absent_extras() {
+        // Check the header alone, without dereferencing an unissued span.
+        let mut details = SymbolDetails::new();
+        for len in [Details::MAX_COUNT, Details::MAX_COUNT + 1, u32::MAX] {
+            details.set(Declarations::span(0, len));
+            assert_eq!(details.list().len, len);
+            assert_eq!(details.list().node_or_start(), NodeId::new(0));
+            assert!(details.extras().is_none());
+        }
+        details.set(Declarations::new());
+        assert!(details.declarations().is_empty());
+        assert!(details.extras().is_none());
+        details.extras_mut().is_replaceable_by_method = true;
+        assert!(details.extras().unwrap().is_replaceable_by_method);
     }
 }

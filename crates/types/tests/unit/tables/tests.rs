@@ -9,6 +9,39 @@ fn tables() -> TypeTables {
 }
 
 #[test]
+fn type_positions_preserve_creation_indices_in_the_store_and_on_the_heap() {
+    let tiny = IdentityDomain::with_limits(crate::IdentityLimits {
+        type_end: 128,
+        ..Default::default()
+    })
+    .unwrap();
+    for (domain, leased) in [(IdentityDomain::new(), true), (tiny, false)] {
+        let mut tables = TypeTables::new(true, false, &domain);
+        assert_eq!(tables.lease.is_some(), leased);
+        assert_eq!(tables.intrinsics.any.index(), 0);
+        assert_eq!(tables.type_of(TypeId::new(0)).flags, TypeFlags::ANY);
+        let start = tables.len();
+        for i in 0..2048 {
+            let id = tables.create_type(TypeFlags::OBJECT, TypeData::PLAIN_OBJECT);
+            assert_eq!(id.index() as usize, start + i);
+            tables.type_mut(id).symbol = Some(SymbolId::new(i as u32));
+        }
+        assert_eq!(tables.len(), start + 2048);
+        assert_eq!(tables.memory_usage().types, tables.len());
+        for i in 0..2048 {
+            let id = TypeId::new((start + i) as u32);
+            assert_eq!(tables.type_of(id).symbol, Some(SymbolId::new(i as u32)));
+        }
+        let _finished = tables.take_finished_storage();
+        assert_eq!(tables.len(), 0);
+        assert!(tables.is_empty());
+        let first = tables.create_type(TypeFlags::OBJECT, TypeData::PLAIN_OBJECT);
+        assert_eq!(first.index(), 0);
+        assert_eq!(tables.type_of(first).flags, TypeFlags::OBJECT);
+    }
+}
+
+#[test]
 fn a_cursor_reads_an_interned_list_and_stops_at_its_end() {
     let mut tables = tables();
     let a = tables.intrinsics.number;
@@ -970,6 +1003,34 @@ fn a_string_literal_text_is_one_type_from_every_entry() {
 }
 
 #[test]
+fn short_literal_keys_cover_every_byte_and_preserve_regular_types_after_eviction() {
+    let mut t = tables();
+    let mut samples = Vec::new();
+    for len in 0..=17 {
+        let zeroes = "\0".repeat(len);
+        let id = t.get_string_literal_type(zeroes.as_str());
+        assert!(samples.iter().all(|&(_, other)| id != other));
+        samples.push((zeroes.clone(), id));
+        for i in 0..len {
+            let mut text = zeroes.clone();
+            text.replace_range(i..=i, "x");
+            let changed = t.get_string_literal_type(text.as_str());
+            assert!(samples.iter().all(|&(_, other)| changed != other));
+            samples.push((text, changed));
+        }
+    }
+    let first = samples[0].1;
+    assert_ne!(t.get_fresh_type_of_literal_type(first), first);
+    for i in 0..(2 << RECENT_LITERAL_BITS) {
+        t.get_string_literal_type(i.to_string().as_str());
+    }
+    for (text, id) in samples {
+        assert_eq!(t.get_string_literal_type(text.as_str()), id);
+        assert_eq!(t.get_string_literal_type(text.as_str()), id);
+    }
+}
+
+#[test]
 fn safe_integer_number_formatting_preserves_previous_bytes() {
     fn before(value: f64) -> String {
         if value.is_nan() {
@@ -1369,6 +1430,7 @@ fn borrowed_instantiation_probes_distinguish_collisions_and_keep_miss_order() {
             .lookup_instantiation(target, &b[..2], None, None, true)
             .unwrap_err();
         let key = miss.key;
+        assert_eq!(miss.arguments(), key.arguments);
         // The miss interned its arguments: the key names that list.
         assert_eq!(t.list_ids.len(), lists + 1);
         assert_eq!(t.list(key.arguments), &b[..2]);
@@ -1633,6 +1695,29 @@ fn type_list_interning_keeps_four_byte_candidates_and_exact_boundary_items() {
     assert_eq!(tables.list(id), &items);
     assert_eq!(tables.intern_type_list(&items), id);
     let _: &hashbrown::HashTable<TypeListId> = &tables.list_ids;
+}
+
+#[test]
+fn a_list_hash_match_still_checks_length_order_and_all_items() {
+    let mut tables = tables();
+    let args = [7, 8, 9, 10].map(TypeId::new);
+    let expected = tables.intern_type_list(&args);
+    let tag = hash_type_list(&args) as u32;
+    let index = (tag >> 8) as usize % RECENT_LISTS;
+    let swapped = [args[0], args[2], args[1], args[3]];
+    for different in [&args[..3], &swapped[..], &[]] {
+        let other = tables.intern_type_list(different);
+        assert_ne!(other, expected);
+        // Simulate a collision even in the tag.
+        tables.other_lists[index] = Some((tag, other));
+        assert_eq!(tables.intern_type_list(&args), expected);
+        assert_eq!(tables.other_lists[index], Some((tag, expected)));
+        assert_eq!(tables.intern_type_list(different), other);
+    }
+    assert_eq!(tables.intern_type_list(&[]), tables.empty_type_list());
+    tables.release_scalar_lookup_buffers();
+    assert!(tables.other_lists.iter().all(Option::is_none));
+    assert!(tables.recent_lists.iter().all(Option::is_none));
 }
 
 #[test]
@@ -2077,4 +2162,54 @@ fn a_plain_key_written_before_its_hash_is_found_and_moved() {
     cache.insert(target, key, args[1], Some(hash));
     assert!(cache.full.is_empty());
     assert_eq!(cache.get(target, key, Some(hash)), Some(args[1]));
+}
+
+#[test]
+fn short_type_list_hits_preserve_order_length_and_reuse_after_collisions() {
+    let mut t = tables();
+    let a = t.intrinsics.string;
+    let b = t.intrinsics.number;
+    let short = t.intern_type_list(&[a]);
+    let pair = t.intern_type_list(&[a, b]);
+    assert_ne!(pair, short);
+    assert_eq!(pair, t.intern_type_list(&[a, b]));
+    assert_ne!(pair, t.intern_type_list(&[b, a]));
+    assert_ne!(pair, t.intern_type_list(&[a, b, b]));
+    let index = short_list_slot(u64::from(a.position()));
+    let other = (1..10000)
+        .map(TypeId::new)
+        .find(|&ty| ty != a && short_list_slot(u64::from(ty.position())) == index)
+        .unwrap();
+    let collision = t.intern_type_list(&[other]);
+    assert_ne!(short, collision);
+    assert_eq!(short, t.intern_type_list(&[a]));
+    assert_eq!(t.list(short), &[a]);
+    assert_eq!(t.list(pair), &[a, b]);
+    assert_eq!(t.list(collision), &[other]);
+}
+
+#[test]
+fn argument_hashes_survive_list_and_instantiation_table_growth() {
+    let mut t = tables();
+    let target = t.intrinsics.string;
+    let items = (1..2049).map(TypeId::new).collect::<Vec<_>>();
+    let mut written = Vec::new();
+    for (n, list) in items.windows(4).enumerate() {
+        let arguments = &list[..n % 4 + 1];
+        let id = t.intern_type_list(arguments);
+        assert_eq!(stored_list_hash(id), hash_type_list(arguments));
+        let miss = t
+            .lookup_instantiation(target, arguments, None, None, false)
+            .unwrap_err();
+        t.publish_instantiation(miss, list[3]);
+        written.push((id, arguments, list[3]));
+    }
+    for (id, args, answer) in written {
+        assert_eq!(t.intern_type_list(args), id);
+        assert_eq!(
+            t.lookup_instantiation(target, args, None, None, false)
+                .unwrap(),
+            answer
+        );
+    }
 }

@@ -488,6 +488,9 @@ const EMPTY_PAYLOAD: u32 = 1;
 /// JSDoc attachment then takes the first unused word (if any); otherwise the
 /// tail holds them. Tails belong to the tree's arena: only `NodeArena`
 /// writes a payload (`alloc_node`, `set_data`, `set_js_doc`).
+// A published node's address is computed from its identity. Keep the
+// most frequently read field at offset zero.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Node {
     pub kind: SyntaxKind,
@@ -499,10 +502,10 @@ pub struct Node {
     /// template literal kinds templateFlags in the remaining bits (their
     /// TokenFlags masks lie within bits 3-14); bit 15 is `HAS_TAIL`.
     literal_flags: u16,
+    pub parent: Option<NodeId>,
     pub flags: i32,
     pub pos: u32,
     pub end: u32,
-    pub parent: Option<NodeId>,
     /// The payload's words (see [`Node::data`]).
     words: [u32; 3],
 }
@@ -1372,14 +1375,34 @@ def render_field_reads(kinds):
         out.append(f"/// The `{plain}` field of a kind that has one, read from its slot.")
         out.append("#[inline]")
         out.append(f"pub fn {plain}_field(&self) -> Option<{id_type}> {{")
-        out.append("let index = match self.kind {")
         by_index = {}
         for kind, field in entries:
             index = next(i for i, slot in enumerate(kind.slots()) if slot is field)
             by_index.setdefault(index, []).append(kind.name)
-        for index, names in sorted(by_index.items()):
-            out.append(" | ".join(f"SyntaxKind::{n}" for n in names) + f" => {index},")
-        out += ["_ => return None,", "};", f"{id_type}::from_position(self.slot(index))", "}", ""]
+        # These fields are read throughout parsing, binding and checking.
+        # They have many possible kinds and several different slots. Look
+        # the slot up directly instead of branching on the kind at each
+        # inlined read. Other fields keep their small matches.
+        if plain in {"modifiers", "name", "expression", "body", "initializer", "question_token", "type"}:
+            out.append("const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {")
+            out.append("let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];")
+            for index, names in sorted(by_index.items()):
+                assert index < 255
+                for n in names:
+                    out.append(f"slots[SyntaxKind::{n} as usize] = {index};")
+            out += [
+                "slots",
+                "};",
+                "let index = SLOTS[self.kind as usize];",
+                "if index == u8::MAX { return None; }",
+                "let index = usize::from(index);",
+            ]
+        else:
+            out.append("let index = match self.kind {")
+            for index, names in sorted(by_index.items()):
+                out.append(" | ".join(f"SyntaxKind::{n}" for n in names) + f" => {index},")
+            out += ["_ => return None,", "};"]
+        out += [f"{id_type}::from_position(self.slot(index))", "}", ""]
     return out
 
 

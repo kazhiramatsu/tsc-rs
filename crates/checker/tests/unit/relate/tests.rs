@@ -722,3 +722,34 @@ fn relation_keys_keep_deferred_roots_as_pairs_after_forcing() {
         },
     );
 }
+
+#[test]
+fn relation_pair_probes_follow_inserts_and_wide_result_replacements() {
+    use super::{pair_hash, CanonicalRelationKey, RECENT_PAIRS};
+    let mut caches = RelationCaches::default();
+    let cache = caches.cache_mut(RelationKind::Assignable);
+    let key = CanonicalRelationKey::pair(0, 0, 0);
+    let collision = (1..10000)
+        .find(|&i| pair_hash(i) as usize % RECENT_PAIRS == pair_hash(0) as usize % RECENT_PAIRS)
+        .unwrap();
+    let other = CanonicalRelationKey::pair(collision as u32, 0, 0);
+    for _ in 0..2 {
+        assert_eq!(cache.probe_canonical(&key), None);
+    }
+    let mut prior = None;
+    for value in [
+        RelationComparisonResult::FAILED,
+        RelationComparisonResult::from_bits(128),
+        RelationComparisonResult::SUCCEEDED,
+    ] {
+        assert_eq!(
+            cache.insert_canonical(CanonicalRelationKey::pair(0, 0, 0), value),
+            prior
+        );
+        assert_eq!(cache.probe_canonical(&key), Some(value));
+        assert_eq!(cache.probe_canonical(&other), None);
+        assert_eq!(cache.probe_canonical(&key), Some(value));
+        assert_eq!(cache.len(), 1);
+        prior = Some(value);
+    }
+}

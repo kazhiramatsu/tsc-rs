@@ -94,6 +94,53 @@ fn empty_conditional_constraints_do_not_hide_later_type_parameter_narrowing() {
 }
 
 #[test]
+fn only_true_arms_and_unrenamed_mapped_values_introduce_annotation_flow() {
+    with_program_state(
+        &[(
+            "a.ts",
+            "function f<T>() {\n\
+let v: T extends string ? T extends number ? never : T : T;\n\
+let renamed: { [K in keyof T as K]: K };\n\
+}",
+        )],
+        &CompilerOptions::default(),
+        |state| {
+            let outer = find_probe_annotation(state.binder.source(0), "v").unwrap();
+            let outer = state.record_of(outer).as_conditional_type().unwrap();
+            let inner = state
+                .record_of(outer.true_type.unwrap())
+                .as_conditional_type()
+                .unwrap();
+            let renamed = find_probe_annotation(state.binder.source(0), "renamed").unwrap();
+            let mapped = state.record_of(renamed).as_mapped_type().unwrap();
+            let number = state.tables.intrinsics.number;
+            for node in [
+                outer.check_type,
+                outer.extends_type,
+                outer.false_type,
+                mapped.r#type,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                state
+                    .get_conditional_flow_type_of_type(number, node)
+                    .unwrap();
+                assert!(state.no_flow_context_nodes.contains(node));
+            }
+            // An inner false branch can still be inside an outer true one.
+            let branch = inner.false_type.unwrap();
+            let narrowed = state.get_type_from_type_node(branch).unwrap();
+            assert!(!state.no_flow_context_nodes.contains(branch));
+            assert!(state
+                .tables
+                .flags_of(narrowed)
+                .intersects(TypeFlags::SUBSTITUTION));
+        },
+    );
+}
+
+#[test]
 fn mapped_context_is_retained_after_a_non_parameter_type_request() {
     with_program_state(
         &[("a.ts", "function f<T>() { let v: { [K in keyof T]: K }; }")],

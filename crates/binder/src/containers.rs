@@ -275,7 +275,7 @@ impl<'a> BinderWorker<'a> {
         } else {
             symbol.members_mut()
         };
-        std::sync::Arc::make_mut(table).reserve(count);
+        std::sync::Arc::make_mut(table).reserve_declarations(count);
     }
 
     /// tsc-port: bindContainer @6.0.3

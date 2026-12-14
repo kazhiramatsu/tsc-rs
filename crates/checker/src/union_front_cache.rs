@@ -7,7 +7,8 @@
 //! No state is shared between checkers. Verification and statistics exist
 //! only with union-cache-shadow (unit tests also keep local statistics).
 //!
-//! A key of up to eight words lives in its slot. A longer one (a union built
+//! Unaliased pairs have compact slots of their own. Other keys up to eight
+//! words live in a single slot. A longer one (a union built
 //! again and again from the same few dozen or few thousand inputs) has a
 //! table of its own beside it: the same complete key, held in a buffer its
 //! slot keeps, under the same store rule.
@@ -17,7 +18,8 @@ use tsc_types::{SymbolId, TypeFlags, TypeId, UnionReduction};
 use crate::state::{CheckResult, CheckerState};
 
 const MAX_WORDS: usize = 8;
-const SLOTS: usize = 1 << 10;
+const SLOTS: usize = 512;
+const PAIR_BUCKETS: usize = 1024;
 /// The table of keys that do not fit a slot: its size, and the longest key
 /// it takes (a longer list is built without a probe, as before).
 const LONG_SLOTS: usize = 1 << 10;
@@ -72,7 +74,7 @@ impl Key {
             }
         }
         hash ^= hash >> 29;
-        Some((key, (hash >> (64 - 10)) as usize))
+        Some((key, (hash >> (64 - SLOTS.ilog2())) as usize))
     }
 }
 
@@ -83,6 +85,34 @@ struct Slot {
 }
 
 const _: () = assert!(std::mem::size_of::<Slot>() == 40);
+
+/// Most requests are two inputs and no alias. Keep the same order and
+/// reduction in twelve bytes. Two such entries including their results
+/// share less space than one general slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pair {
+    inputs: [TypeId; 2],
+    reduction: UnionReduction,
+}
+
+impl Pair {
+    fn index(self) -> usize {
+        let [a, b] = self.inputs;
+        let meta = 1 | ((self.reduction as u64) << 1) | (2 << 3);
+        let mix = |hash: u64, ty: TypeId| {
+            (hash ^ u64::from(ty.position())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        };
+        (mix(mix(meta, a), b) >> (64 - PAIR_BUCKETS.ilog2())) as usize
+    }
+}
+
+type PairBucket = [Option<(Pair, TypeId)>; 2];
+const _: () = assert!(std::mem::size_of::<PairBucket>() == 32);
+
+enum Probe {
+    Pair(Pair, usize),
+    Words(Key, usize),
+}
 
 /// A key too long for a `Slot`: `words` is the whole key - the meta word,
 /// the inputs in order, then the alias and its arguments. An evicted
@@ -133,6 +163,7 @@ const _: () = assert!(LONG_SLOTS == 1 << 10);
 #[derive(Default)]
 pub(crate) struct UnionFrontCache {
     slots: Vec<Slot>,
+    pairs: Vec<PairBucket>,
     long_slots: Vec<LongSlot>,
     /// Increment before either unstable reduction, including in nested calls.
     pub(crate) impure: u64,
@@ -169,6 +200,31 @@ impl UnionFrontCache {
             key,
             result: Some(result),
         };
+    }
+
+    fn lookup_pair(&mut self, key: Pair, index: usize) -> Option<TypeId> {
+        let bucket = self.pairs.get_mut(index)?;
+        let (front, result) = bucket[0]?;
+        if front == key {
+            return Some(result);
+        }
+        let (second, result) = bucket[1]?;
+        if second != key {
+            return None;
+        }
+        bucket.swap(0, 1);
+        Some(result)
+    }
+
+    fn store_pair(&mut self, key: Pair, index: usize, result: TypeId) {
+        if self.pairs.is_empty() {
+            self.pairs = vec![[None; 2]; PAIR_BUCKETS];
+        }
+        // A nested union construction can use the same bucket. Keep only
+        // the index across the call and read the current front on return.
+        let bucket = &mut self.pairs[index];
+        bucket[1] = bucket[0];
+        bucket[0] = Some((key, result));
     }
 
     fn lookup_long(
@@ -258,14 +314,29 @@ impl CheckerState<'_> {
             }
             return self.get_union_type_ex_uncached(types, reduction, alias, arguments, origin);
         }
-        let Some((key, index)) = Key::new(types, reduction, alias, arguments) else {
+        let (probe, cached) = if let (None, &[a, b]) = (alias, types) {
+            let key = Pair {
+                inputs: [a, b],
+                reduction,
+            };
+            let index = key.index();
+            (
+                Probe::Pair(key, index),
+                self.union_front_cache.lookup_pair(key, index),
+            )
+        } else if let Some((key, index)) = Key::new(types, reduction, alias, arguments) {
+            (
+                Probe::Words(key, index),
+                self.union_front_cache.lookup(key, index),
+            )
+        } else {
             return self.get_union_type_long_cached(types, reduction, alias, arguments);
         };
         #[cfg(any(test, feature = "union-cache-shadow"))]
         {
             self.union_front_cache.stats.lookups += 1;
         }
-        if let Some(cached) = self.union_front_cache.lookup(key, index) {
+        if let Some(cached) = cached {
             #[cfg(any(test, feature = "union-cache-shadow"))]
             {
                 self.union_front_cache.stats.hits += 1;
@@ -288,7 +359,10 @@ impl CheckerState<'_> {
         };
         let rejected = before.rejections(self, result);
         if !rejected.iter().any(|&no| no) {
-            self.union_front_cache.store(key, index, result);
+            match probe {
+                Probe::Pair(key, index) => self.union_front_cache.store_pair(key, index, result),
+                Probe::Words(key, index) => self.union_front_cache.store(key, index, result),
+            }
             #[cfg(any(test, feature = "union-cache-shadow"))]
             {
                 self.union_front_cache.stats.stores += 1;
@@ -496,10 +570,43 @@ mod tests {
             assert_eq!(cache.lookup(plain, 0), None);
             assert_eq!(cache.lookup(other, 0), Some(a));
         }
-        assert_eq!(std::mem::size_of::<Slot>() * SLOTS, 40 * 1024);
+        assert_eq!(
+            std::mem::size_of::<Slot>() * SLOTS + std::mem::size_of::<PairBucket>() * PAIR_BUCKETS,
+            52 * 1024
+        );
         assert!(Key::new(&[a; 8], UnionReduction::Literal, None, None).is_some());
         assert!(Key::new(&[a; 9], UnionReduction::Literal, None, None).is_none());
         assert!(Key::new(&[a; 8], UnionReduction::Literal, Some(symbol), None).is_none());
+    }
+
+    #[test]
+    fn pair_bucket_matches_both_ids_and_reduction_before_promoting() {
+        let a = TypeId::new(1);
+        let b = TypeId::new(2);
+        let plain = Pair {
+            inputs: [a, b],
+            reduction: UnionReduction::Literal,
+        };
+        let reverse = Pair {
+            inputs: [b, a],
+            ..plain
+        };
+        let subtype = Pair {
+            reduction: UnionReduction::Subtype,
+            ..plain
+        };
+        let mut cache = UnionFrontCache::default();
+        let i = plain.index();
+        assert_eq!(cache.lookup_pair(plain, i), None);
+        cache.store_pair(plain, i, a);
+        assert_eq!(cache.lookup_pair(reverse, i), None);
+        cache.store_pair(reverse, i, b);
+        assert_eq!(cache.lookup_pair(subtype, i), None);
+        assert_eq!(cache.lookup_pair(plain, i), Some(a));
+        cache.store_pair(subtype, i, b);
+        assert_eq!(cache.lookup_pair(reverse, i), None);
+        assert_eq!(cache.lookup_pair(plain, i), Some(a));
+        assert_eq!(cache.lookup_pair(subtype, i), Some(b));
     }
 
     #[test]

@@ -8,11 +8,11 @@ fn ascii_trivia_matches_the_class_table_at_every_bound() {
             let mut line_break = false;
             for &byte in &bytes[..end] {
                 let class = BYTE_CLASS[byte as usize];
-                if !matches!(class, b' ' | b'\n') {
+                if !matches!(class, HORIZONTAL | LINE_BREAK) {
                     break;
                 }
                 len += 1;
-                line_break |= class == b'\n';
+                line_break |= class == LINE_BREAK;
             }
             assert_eq!(ascii_trivia_run(&bytes[..end]), (len, line_break));
         }
@@ -225,7 +225,54 @@ fn bulk_bodies_keep_unicode_directive_lines_and_bounded_lookahead() {
 }
 
 #[test]
+fn identifier_words_match_ascii_alphanumeric_at_every_offset_and_bound() {
+    let sample = *b"01234567Zz1AZaa9az092ZAaazZA123490azAYZ10z2yr02z";
+    for i in 0..sample.len() {
+        for byte in u8::MIN..=u8::MAX {
+            let mut bytes = sample;
+            bytes[i] = byte;
+            for end in 0..=bytes.len() {
+                let expected = if byte.is_ascii_alphanumeric() {
+                    end
+                } else {
+                    end.min(i)
+                };
+                assert_eq!(
+                    ascii_alphanumeric_run(&bytes[..end]),
+                    expected,
+                    "{i} {byte} {end}"
+                );
+            }
+        }
+    }
+    for i in 0..8 {
+        let mut bytes = [0xff; 8];
+        bytes[..i].fill(b'z');
+        assert_eq!(ascii_alphanumeric_run(&bytes), i);
+    }
+}
+
+#[test]
 fn ascii_identifier_answers_and_mixed_continuations() {
+    // '$' and '_' can move a name into the continuation loop at any
+    // byte, including the first or last byte of a word and the range end.
+    for special in ['$', '_'] {
+        for i in 0..32 {
+            let prefix = "x".repeat(i);
+            let text = format!(r"{prefix}{special}9_é\u0061!");
+            let mut scanner = Scanner::new(&text, LanguageVariant::Standard);
+            assert_eq!(scanner.scan(), SyntaxKind::Identifier);
+            assert_eq!(
+                scanner.token_value(),
+                format!("{prefix}{special}9_éa").as_str()
+            );
+            assert_eq!(scanner.scan(), SyntaxKind::ExclamationToken);
+            scanner.reset_range(0, i + 1);
+            assert_eq!(scanner.scan(), SyntaxKind::Identifier);
+            assert_eq!(scanner.token_value_source(), Some(&text[..i + 1]));
+            assert_eq!(scanner.scan(), SyntaxKind::EndOfFileToken);
+        }
+    }
     let starts = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_";
     for byte in 0..=127u8 {
         let expected_start = starts.contains(&byte);
@@ -2082,4 +2129,72 @@ fn a_directive_follows_only_slashes_asterisks_and_white_space() {
     ] {
         assert_eq!(kinds(text), expected, "{text:?}");
     }
+}
+
+#[test]
+fn skipping_the_first_trivia_byte_preserves_line_breaks_and_token_ranges() {
+    for gap in [
+        " ", "\n", "\r", "\r\n", "  \n\t", "\u{b}", "\u{c}", "\t \r \n",
+    ] {
+        for next in ["x", "(", "Ω", ""] {
+            let text = format!("x{gap}{next}");
+            let mut scanner = Scanner::new(&text, LanguageVariant::Standard);
+            assert_eq!(scanner.scan(), SyntaxKind::Identifier);
+            let token = scanner.scan();
+            let expected = match next {
+                "" => SyntaxKind::EndOfFileToken,
+                "(" => SyntaxKind::OpenParenToken,
+                _ => SyntaxKind::Identifier,
+            };
+            assert_eq!(token, expected, "{text:?}");
+            assert_eq!(scanner.token_start, 1 + gap.len());
+            assert_eq!(scanner.pos, text.len());
+            assert_eq!(
+                scanner
+                    .token_flags
+                    .contains(TokenFlags::PRECEDING_LINE_BREAK),
+                gap.contains(['\r', '\n'])
+            );
+        }
+    }
+}
+
+#[test]
+fn trivia_classification_does_not_admit_other_controls() {
+    for b in 0..=0x20u8 {
+        let class = BYTE_CLASS[b as usize];
+        match b {
+            b'\t' | 0x0b | 0x0c | b' ' => assert_eq!(class, HORIZONTAL),
+            b'\n' | b'\r' => assert_eq!(class, LINE_BREAK),
+            _ => {
+                assert_eq!(class, INVALID_CONTROL);
+                let text = format!("{}a", char::from(b));
+                let mut scanner = Scanner::new(&text, LanguageVariant::Standard);
+                assert_eq!(scanner.scan(), SyntaxKind::Unknown);
+                assert_eq!(scanner.scan(), SyntaxKind::Identifier);
+            }
+        }
+    }
+}
+
+#[test]
+fn single_punctuation_uses_the_token_byte_after_trivia() {
+    let mut scanner = Scanner::new(" ( ) , : ; [ ] { } ~ @", LanguageVariant::Standard);
+    for expected in [
+        SyntaxKind::OpenParenToken,
+        SyntaxKind::CloseParenToken,
+        SyntaxKind::CommaToken,
+        SyntaxKind::ColonToken,
+        SyntaxKind::SemicolonToken,
+        SyntaxKind::OpenBracketToken,
+        SyntaxKind::CloseBracketToken,
+        SyntaxKind::OpenBraceToken,
+        SyntaxKind::CloseBraceToken,
+        SyntaxKind::TildeToken,
+        SyntaxKind::AtToken,
+    ] {
+        assert_eq!(scanner.scan(), expected);
+        assert_eq!(scanner.pos(), scanner.token_start() + 1);
+    }
+    assert_eq!(scanner.scan(), SyntaxKind::EndOfFileToken);
 }

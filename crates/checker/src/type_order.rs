@@ -18,7 +18,7 @@ use tsc_types::{MapperId, SymbolFlags, SymbolId, TypeId, TypeOrder, TypeOrderCon
 use crate::instantiate::{MapperStore, TypeMapper};
 use crate::links::LinksTables;
 use crate::program::ProgramBinder;
-use crate::state::CheckerState;
+use crate::state::{CheckerState, SymbolIds};
 
 /// The order context of one checker state. [`OrderCtx::order`] is `None`
 /// with the option off (tsc's type-id order), so the table methods keep
@@ -111,42 +111,66 @@ impl<'s, 'a> OrderCtx<'s, 'a> {
     /// The position part of a symbol's `compareSymbols` key: declared
     /// symbols first, by the Program file index and position of their first
     /// declaration (`compareNodes`); undeclared symbols after them.
-    fn symbol_key(&self, symbol: SymbolId) -> SymbolKey {
-        match self.binder.symbol(symbol).declarations().first() {
-            Some(&declaration) => {
-                let (file, pos) = self.node_position(declaration);
-                SymbolKey {
-                    undeclared: false,
-                    file,
-                    pos,
-                    symbol,
-                }
+    #[inline(always)]
+    fn symbol_key(
+        &self,
+        symbol: SymbolId,
+        container: Option<&mut DeclarationRanges<'_>>,
+    ) -> SymbolKey {
+        let record = self.binder.symbol(symbol);
+        let first = record.first_declaration();
+        let (mut file_rank, pos, end) = match first {
+            Some(declaration) => {
+                let file = self.binder.file_index_of_node(declaration);
+                debug_assert!(file < SymbolKey::UNDECLARED);
+                let node = self.binder.node_record(declaration);
+                (file, node.pos, node.end)
             }
-            None => SymbolKey {
-                undeclared: true,
-                file: 0,
-                pos: 0,
-                symbol,
-            },
+            None => (SymbolKey::UNDECLARED, 0, 0),
+        };
+        // Containment uses the value declaration. Usually that was the
+        // first declaration and its range is already in hand.
+        if let Some(ranges) = container {
+            let inside = record.value_declaration.is_some_and(|value| {
+                if Some(value) == first {
+                    ranges.contains(pos, end)
+                } else {
+                    let node = self.binder.node_record(value);
+                    ranges.contains(node.pos, node.end)
+                }
+            });
+            if !inside {
+                file_rank |= SymbolKey::OUTSIDE;
+            }
+        }
+        SymbolKey {
+            file_rank,
+            pos,
+            symbol,
         }
     }
 
     /// `compareSymbols` on two precomputed keys: the declaration position,
     /// then the name (UTF-16 code units) and creation order on ties, as
     /// [`TypeOrderContext::compare_symbols`] decides them.
+    #[inline]
     fn compare_keys(&self, a: &SymbolKey, b: &SymbolKey) -> Ordering {
-        if a.symbol == b.symbol {
+        a.file_rank
+            .cmp(&b.file_rank)
+            .then_with(|| a.pos.cmp(&b.pos))
+            .then_with(|| self.compare_tied_symbols(a.symbol, b.symbol))
+    }
+
+    // During a sort one symbol always has one position key, so even
+    // identity needs testing only on a tie. Keep the name and creation
+    // order comparisons out of the common position comparison.
+    #[inline(never)]
+    fn compare_tied_symbols(&self, a: SymbolId, b: SymbolId) -> Ordering {
+        if a == b {
             return Ordering::Equal;
         }
-        a.undeclared
-            .cmp(&b.undeclared)
-            .then(a.file.cmp(&b.file))
-            .then(a.pos.cmp(&b.pos))
-            .then_with(|| self.compare_symbol_names(a.symbol, b.symbol))
-            .then_with(|| {
-                self.binder
-                    .compare_symbol_creation_order(a.symbol, b.symbol)
-            })
+        self.compare_symbol_names(a, b)
+            .then_with(|| self.binder.compare_symbol_creation_order(a, b))
     }
 
     /// Sort `symbols` by `compareSymbols`. The declaration position of each
@@ -160,7 +184,7 @@ impl<'s, 'a> OrderCtx<'s, 'a> {
         }
         let mut keys: Vec<SymbolKey> = symbols
             .iter()
-            .map(|&symbol| self.symbol_key(symbol))
+            .map(|&symbol| self.symbol_key(symbol, None))
             .collect();
         keys.sort_by(|a, b| self.compare_keys(a, b));
         for (slot, key) in symbols.iter_mut().zip(&keys) {
@@ -173,10 +197,19 @@ impl<'s, 'a> OrderCtx<'s, 'a> {
 /// [`OrderCtx::symbol_key`]).
 #[derive(Clone, Copy)]
 struct SymbolKey {
-    undeclared: bool,
-    file: usize,
+    file_rank: usize,
     pos: u32,
     symbol: SymbolId,
+}
+
+impl SymbolKey {
+    // The file index addresses a non-zero-sized entry in a Vec, whose
+    // allocation cannot exceed isize::MAX bytes. The last rank in each
+    // group can therefore represent an undeclared symbol. Folding the
+    // outside group into the rank keeps the sort keys at two words on
+    // 64-bit targets, even for a class or interface with inherited members.
+    const UNDECLARED: usize = isize::MAX as usize;
+    const OUTSIDE: usize = Self::UNDECLARED + 1;
 }
 
 impl TypeOrderContext for OrderCtx<'_, '_> {
@@ -383,8 +416,101 @@ impl TypeOrderContext for OrderCtx<'_, '_> {
 /// building keys, so a nested call can only take empty, independent buffers.
 #[derive(Default)]
 pub(crate) struct NamedMemberOrderBuffers {
-    keys: Vec<(bool, SymbolKey)>,
+    keys: Vec<SymbolKey>,
     ranges: Vec<(u32, u32)>,
+    recent: Vec<MemberPermutation>,
+}
+
+/// Two instantiations can have different symbols in the same declaration
+/// order. Save the permutation only where no tie needed a name or a symbol
+/// creation order. The only remaining inputs to the comparison are the
+/// first declaration, and for a class or interface, containment of the
+/// value declaration. File-binder containers and the nodes are immutable.
+/// Member symbols may be transient, so check their inputs afresh on every
+/// use and always select from the current list.
+#[derive(Default)]
+struct MemberPermutation {
+    container: Option<SymbolId>,
+    order: Vec<MemberPosition>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemberPosition {
+    input: u32,
+    first: Option<NodeId>,
+    value: Option<NodeId>,
+}
+
+impl MemberPosition {
+    #[inline]
+    fn read(binder: &ProgramBinder<'_>, members: &[SymbolId], input: u32, grouped: bool) -> Self {
+        let symbol = binder.symbol(members[input as usize]);
+        Self {
+            input,
+            first: symbol.first_declaration(),
+            value: if grouped {
+                symbol.value_declaration
+            } else {
+                None
+            },
+        }
+    }
+}
+
+impl MemberPermutation {
+    fn slot(
+        binder: &ProgramBinder<'_>,
+        members: &[SymbolId],
+        container: Option<SymbolId>,
+    ) -> Option<usize> {
+        if !(9..=512).contains(&members.len()) {
+            return None;
+        }
+        let key = match container {
+            Some(id) if id.index() & tsc_types::TRANSIENT_SYMBOL_BIT != 0 => return None,
+            Some(id) => id.index(),
+            None => binder.symbol(members[0]).first_declaration()?.position(),
+        };
+        Some(
+            (u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - 32usize.ilog2())) as usize,
+        )
+    }
+
+    fn matches(
+        &self,
+        binder: &ProgramBinder<'_>,
+        members: &[SymbolId],
+        container: Option<SymbolId>,
+    ) -> bool {
+        self.container == container
+            && self.order.len() == members.len()
+            && self.order.iter().all(|&position| {
+                position
+                    == MemberPosition::read(binder, members, position.input, container.is_some())
+            })
+    }
+
+    /// Return whether the input positions alone determine the order.
+    fn sort(
+        &mut self,
+        ctx: &OrderCtx<'_, '_>,
+        members: &[SymbolId],
+        container: Option<SymbolId>,
+        keys: &[SymbolKey],
+    ) -> bool {
+        self.container = container;
+        self.order.clear();
+        self.order.extend(
+            (0..members.len() as u32)
+                .map(|i| MemberPosition::read(ctx.binder, members, i, container.is_some())),
+        );
+        let key = |p: &MemberPosition| &keys[p.input as usize];
+        self.order.sort_by(|a, b| ctx.compare_keys(key(a), key(b)));
+        self.order.windows(2).all(|pair| {
+            let (a, b) = (key(&pair[0]), key(&pair[1]));
+            (a.file_rank, a.pos) != (b.file_rank, b.pos)
+        })
+    }
 }
 
 /// Containment compares positions across all declarations of a merged symbol.
@@ -465,20 +591,120 @@ impl<'a> CheckerState<'a> {
         if !self.stable_type_ordering || members.len() < 2 {
             return;
         }
+        let mut buffers = self.named_member_order_buffers.take();
+        self.collect_member_keys(
+            members,
+            self.member_group(container),
+            &mut buffers.keys,
+            &mut buffers.ranges,
+        );
         let ctx = order_ctx!(self);
-        let class_or_interface = container.filter(|&container| {
+        buffers.keys.sort_by(|a, b| ctx.compare_keys(a, b));
+        for (slot, key) in members.iter_mut().zip(&buffers.keys) {
+            *slot = key.symbol;
+        }
+        self.named_member_order_buffers.set(buffers);
+    }
+
+    /// A filtered snapshot is already immutable. Read the sorted IDs out
+    /// of the key buffer directly so that a list which needs reordering
+    /// allocates only its final Arc, and a full list already in order can
+    /// keep the table's allocation.
+    pub(crate) fn order_named_member_list(
+        &self,
+        members: &crate::member_table::FrozenMembers,
+        properties: SymbolIds,
+        container: Option<SymbolId>,
+    ) -> SymbolIds {
+        if !self.stable_type_ordering || properties.len() < 2 {
+            return properties;
+        }
+        let mut buffers = self.named_member_order_buffers.take();
+        let group = self.member_group(container);
+        let ctx = order_ctx!(self);
+        let result = if let Some(index) = MemberPermutation::slot(&self.binder, &properties, group)
+        {
+            if buffers.recent.is_empty() {
+                buffers.recent.resize_with(32, MemberPermutation::default);
+            }
+            let entry = &mut buffers.recent[index];
+            let hit = entry.matches(&self.binder, &properties, group);
+            let keep = if hit {
+                true
+            } else {
+                self.collect_member_keys(
+                    &properties,
+                    group,
+                    &mut buffers.keys,
+                    &mut buffers.ranges,
+                );
+                entry.sort(&ctx, &properties, group, &buffers.keys)
+            };
+            let sorted = entry.order.iter().map(|p| properties[p.input as usize]);
+            debug_assert!(
+                !hit || {
+                    let mut checked = properties.to_vec();
+                    self.order_named_members_if_stable(&mut checked, container);
+                    sorted.clone().eq(checked)
+                }
+            );
+            let result = Self::publish_ordered_members(members, &properties, sorted);
+            if !keep {
+                entry.order.clear();
+            }
+            result
+        } else {
+            self.collect_member_keys(&properties, group, &mut buffers.keys, &mut buffers.ranges);
+            buffers.keys.sort_by(|a, b| ctx.compare_keys(a, b));
+            Self::publish_ordered_members(
+                members,
+                &properties,
+                buffers.keys.iter().map(|key| key.symbol),
+            )
+        };
+        self.named_member_order_buffers.set(buffers);
+        result
+    }
+
+    #[inline]
+    fn publish_ordered_members(
+        members: &crate::member_table::FrozenMembers,
+        properties: &SymbolIds,
+        sorted: impl Iterator<Item = SymbolId> + Clone,
+    ) -> SymbolIds {
+        if properties.len() == members.len() && sorted.clone().eq(members.symbols().iter().copied())
+        {
+            members.symbol_list()
+        } else if properties.len() != members.len() && sorted.clone().eq(properties.iter().copied())
+        {
+            properties.clone()
+        } else {
+            SymbolIds::from_nonempty_arc(sorted.collect())
+        }
+    }
+
+    fn member_group(&self, container: Option<SymbolId>) -> Option<SymbolId> {
+        container.filter(|&container| {
             self.binder
                 .symbol(container)
                 .flags
                 .intersects(SymbolFlags::CLASS | SymbolFlags::INTERFACE)
-        });
+        })
+    }
+
+    fn collect_member_keys(
+        &self,
+        members: &[SymbolId],
+        class_or_interface: Option<SymbolId>,
+        keys: &mut Vec<SymbolKey>,
+        container_ranges: &mut Vec<(u32, u32)>,
+    ) {
+        let ctx = order_ctx!(self);
         // getNamedMembers' `isDeclarationContainedBy` (50178-50188): the
         // symbol's value declaration lies within one of the container's
         // declarations (positions compared as tsc does, without a file check).
-        let NamedMemberOrderBuffers {
-            mut keys,
-            ranges: mut container_ranges,
-        } = self.named_member_order_buffers.take();
+        keys.clear();
+        container_ranges.clear();
         if let Some(container) = class_or_interface {
             let declarations: &[NodeId] = self.binder.symbol(container).declarations();
             container_ranges.extend(
@@ -487,33 +713,13 @@ impl<'a> CheckerState<'a> {
                     .map(|&declaration| (self.pos_of(declaration), self.end_of(declaration))),
             );
         }
-        let mut containment = DeclarationRanges::new(&mut container_ranges, members.len());
-        let mut outside_container = |symbol: SymbolId| -> bool {
-            if containment.ranges.is_empty() {
-                return false;
-            }
-            let Some(declaration) = self.binder.symbol(symbol).value_declaration else {
-                return true;
-            };
-            let (pos, end) = (self.pos_of(declaration), self.end_of(declaration));
-            !containment.contains(pos, end)
-        };
+        let mut containment = DeclarationRanges::new(container_ranges, members.len());
+        let mut ranges = (!containment.ranges.is_empty()).then_some(&mut containment);
         keys.extend(
             members
                 .iter()
-                .map(|&symbol| (outside_container(symbol), ctx.symbol_key(symbol))),
+                .map(|&symbol| ctx.symbol_key(symbol, ranges.as_deref_mut())),
         );
-        keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| ctx.compare_keys(&a.1, &b.1)));
-        for (slot, key) in members.iter_mut().zip(&keys) {
-            *slot = key.1.symbol;
-        }
-        keys.clear();
-        container_ranges.clear();
-        self.named_member_order_buffers
-            .set(NamedMemberOrderBuffers {
-                keys,
-                ranges: container_ranges,
-            });
     }
 
     // ---- table twins that take this checker's order ----
@@ -548,16 +754,26 @@ impl<'a> CheckerState<'a> {
         self.tables.remove_type(ctx.order(), ty, target)
     }
 
-    /// `tables.add_optionality` with this checker's order.
+    /// As in TypeTables::add_optionality, only optional slots under
+    /// strict null checks can need a union. Avoid materializing an
+    /// ordering context on every required parameter read.
+    #[inline]
     pub(crate) fn add_optionality(
         &mut self,
         ty: TypeId,
         is_property: bool,
         is_optional: bool,
     ) -> TypeId {
+        if !is_optional || !self.tables.strict_null_checks {
+            return ty;
+        }
+        self.optional_slot_type(ty, is_property)
+    }
+
+    #[inline(never)]
+    fn optional_slot_type(&mut self, ty: TypeId, is_property: bool) -> TypeId {
         let ctx = order_ctx!(self);
-        self.tables
-            .add_optionality(ctx.order(), ty, is_property, is_optional)
+        self.tables.get_optional_type(ctx.order(), ty, is_property)
     }
 
     /// `tables.get_tuple_target_type` with this checker's order.

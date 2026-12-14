@@ -73,6 +73,21 @@ fn arena_allocates_sequential_ids() {
 }
 
 #[test]
+fn checker_transient_reads_address_the_arena_record_after_growth() {
+    let mut arena = SymbolArena::with_base(tsc_types::TRANSIENT_SYMBOL_BIT);
+    let name = escape_leading_underscores("x");
+    let ids: Vec<_> = (0..129)
+        .map(|_| arena.alloc(SymbolFlags::TRANSIENT, name))
+        .collect();
+    for id in ids {
+        assert!(std::ptr::eq(
+            arena.transient_symbol(id),
+            arena.get(id).unwrap()
+        ));
+    }
+}
+
+#[test]
 fn persistent_and_transient_partitions_fail_with_typed_exhaustion() {
     let mut persistent = SymbolArena::with_base(tsc_types::TRANSIENT_SYMBOL_BIT - 1);
     assert_eq!(
@@ -214,8 +229,8 @@ fn a_symbol_table_filter_survives_collisions_cloning_removal_and_clear() {
 }
 
 #[test]
-fn a_symbol_table_holds_two_entries_in_its_map_and_grows_a_vector_beyond() {
-    // Most tables hold one or two entries: those live in the map's own block.
+fn a_symbol_table_holds_two_entries_inline_and_grows_a_vector_beyond() {
+    // Most tables hold one or two entries: those can stay inline.
     // A third entry moves them into a vector of four slots that doubles when
     // it is full; reads, order and equality do not depend on where the
     // entries live.
@@ -237,8 +252,8 @@ fn a_symbol_table_holds_two_entries_in_its_map_and_grows_a_vector_beyond() {
         table
     };
     assert_eq!(SymbolTable::default().heap_bytes(), 0);
-    assert_eq!(filled(1).heap_bytes(), MAP);
-    assert_eq!(filled(2).heap_bytes(), MAP);
+    assert_eq!(filled(1).heap_bytes(), 0);
+    assert_eq!(filled(2).heap_bytes(), 0);
     assert_eq!(filled(3).heap_bytes(), MAP + 4 * ENTRY);
     assert_eq!(filled(4).heap_bytes(), MAP + 4 * ENTRY);
     assert_eq!(filled(5).heap_bytes(), MAP + 8 * ENTRY);
@@ -313,9 +328,9 @@ fn a_symbol_table_holds_two_entries_in_its_map_and_grows_a_vector_beyond() {
         );
         assert_eq!(table.iter().collect::<SymbolTableEntries>().len(), count);
     }
-    // A copy holds what it needs: two entries in its map, three in a vector
+    // A copy holds what it needs: two entries inline, three in a vector
     // of three.
-    assert_eq!(filled(2).clone().heap_bytes(), MAP);
+    assert_eq!(filled(2).clone().heap_bytes(), 0);
     assert_eq!(filled(3).clone().heap_bytes(), MAP + 3 * ENTRY);
     // A table that shrinks back to two entries reads as one that never grew.
     let mut shrunk = filled(3);
@@ -331,7 +346,7 @@ fn a_symbol_table_holds_two_entries_in_its_map_and_grows_a_vector_beyond() {
     assert_eq!(shrunk.insert(names[2], ids[8]), Some(ids[2]));
     assert_eq!(shrunk.get_full(names[2]), Some((1, &names[2], &ids[8])));
     // Values can be rewritten in place in both forms.
-    for count in [2, 5] {
+    for count in [1, 2, 5] {
         let mut table = filled(count);
         for id in table.values_mut() {
             *id = ids[8];
@@ -343,13 +358,46 @@ fn a_symbol_table_holds_two_entries_in_its_map_and_grows_a_vector_beyond() {
         assert_eq!(table.heap_bytes(), 0);
         assert!(table.is_empty());
     }
+    // Rewriting the only value, removing either position and then
+    // promoting to a map cannot expose an old value or a duplicate.
+    for removed in 0..2 {
+        let mut table = filled(1);
+        assert_eq!(table.insert(names[0], ids[7]), Some(ids[0]));
+        assert_eq!(table.get_mut(names[1]), None);
+        *table.get_mut(names[0]).unwrap() = ids[6];
+        assert_eq!(table.get_full(names[0]), Some((0, &names[0], &ids[6])));
+        assert_eq!(table.get_index(1), None);
+        let mut copy = table.clone();
+        assert_eq!(copy.shift_remove(names[0]), Some(ids[6]));
+        assert_eq!(copy, SymbolTable::default());
+        assert_eq!(table.insert(names[1], ids[1]), None);
+        assert_eq!(table.insert(names[1], ids[5]), Some(ids[1]));
+        assert_eq!(table.shift_remove(names[removed]), Some(ids[6 - removed]));
+        assert_eq!(
+            table.get_index(0),
+            Some((&names[1 - removed], &ids[5 + removed]))
+        );
+        assert_eq!(table.get_index(1), None);
+        assert_eq!(table.shift_remove(names[removed]), None);
+        *table.iter_mut().next().unwrap().1 = ids[9];
+        table.reserve(5);
+        assert_eq!(
+            table.get_full(names[1 - removed]),
+            Some((0, &names[1 - removed], &ids[9]))
+        );
+        assert_eq!(table.len(), 1);
+        for &i in &[1usize, 0, 2, 3] {
+            table.insert(names[i], ids[i]);
+        }
+        assert_eq!(table, filled(4));
+    }
     // Collected and extended tables take the same forms.
     let collected: SymbolTable = names[..2]
         .iter()
         .copied()
         .zip(ids.iter().copied())
         .collect();
-    assert_eq!(collected.heap_bytes(), MAP);
+    assert_eq!(collected.heap_bytes(), 0);
     assert_eq!(collected, filled(2));
     let mut extended = filled(1);
     extended.extend(names[1..7].iter().copied().zip(ids[1..7].iter().copied()));
@@ -470,4 +518,88 @@ fn cloned_symbol_arenas_own_every_declaration_list() {
         cloned.symbol(multiple).declarations(),
         [NodeId::new(1), NodeId::new(2)]
     );
+}
+
+#[test]
+fn first_declaration_requires_an_empty_list_and_no_extra_fields() {
+    let name = escape_leading_underscores("s");
+    let node = NodeId::new(7);
+    let mut symbol = Symbol::new(SymbolFlags::NONE, name);
+    assert!(symbol.try_add_first_declaration(node));
+    assert!(!symbol.try_add_first_declaration(node));
+    assert!(!symbol.try_add_first_declaration(NodeId::new(8)));
+    assert_eq!(symbol.declarations(), &[node]);
+
+    let mut module = Symbol::new(SymbolFlags::VALUE_MODULE, name);
+    module.extras_mut().const_enum_only_module = Some(true);
+    assert!(!module.try_add_first_declaration(node));
+    assert!(module.declarations().is_empty());
+    assert_eq!(module.extras().const_enum_only_module, Some(true));
+}
+
+#[test]
+fn symbol_details_keep_lists_borrowable_across_table_and_list_changes() {
+    let mut pool = DeclarationPool::with_chunk_capacity(16);
+    let mut symbol = Symbol::new(SymbolFlags::NONE, escape_leading_underscores("s"));
+    let plain = symbol.clone();
+    let node = NodeId::new(u32::MAX - 1);
+    let one = pool.alloc(&[node]);
+    let list = pool.alloc(&[node, NodeId::new(2), node]);
+    assert!(symbol.declarations().is_empty());
+    symbol.set_declarations(one);
+    assert_eq!(symbol.declarations(), [node]);
+    assert_eq!(symbol.declaration_list(), one);
+    assert_eq!(symbol.first_declaration(), Some(node));
+    assert_eq!(symbol.tables().count(), 0);
+    symbol.set_declarations(list);
+    assert_eq!(symbol.declarations(), &*list);
+    let before = symbol.clone();
+
+    let export = SymbolId::new(1);
+    symbol.set_export_symbol(export);
+    assert_eq!(symbol.declaration_list(), list);
+    assert_eq!(symbol.first_declaration(), Some(node));
+    assert_eq!(symbol.export_symbol(), Some(export));
+    assert_eq!(before.export_symbol(), None);
+    let copy = symbol.clone();
+    symbol.set_declarations(one);
+    assert_eq!(symbol.declarations(), [node]);
+    assert_eq!(symbol.export_symbol(), Some(export));
+    assert_eq!(copy.declarations(), &*list);
+
+    symbol.set_declarations(Declarations::new());
+    assert!(symbol.declarations().is_empty());
+    assert_eq!(symbol.first_declaration(), None);
+    assert_eq!(symbol.tables().count(), 3);
+    assert_ne!(symbol, plain);
+}
+
+#[test]
+fn classifiable_names_keep_order_but_compare_by_membership() {
+    let names: Vec<_> = (0..337)
+        .map(|i| escape_leading_underscores(&format!("__member{i}")))
+        .collect();
+    let mut left = EscapedNameSet::new();
+    assert!(left.is_empty());
+    assert_eq!(left.memory_usage(), (0, 0, 0));
+    let mut right = left.clone();
+    right.reserve(names.len());
+    for &name in &names {
+        assert!(left.insert(name));
+        assert!(!left.insert(name));
+        assert!(left.contains(name));
+    }
+    assert!(left.contains("___member17"));
+    assert!(!left.contains("__member17"));
+    assert_eq!(left.iter().copied().collect::<Vec<_>>(), names);
+    assert_ne!(left, right);
+    for &name in names.iter().rev() {
+        assert!(right.insert(name));
+    }
+    assert_eq!(left, right);
+    assert_eq!(left, left.clone());
+    assert_eq!(left.into_iter().collect::<Vec<_>>(), names);
+    let (count, live, requested) = right.memory_usage();
+    assert_eq!(count, names.len());
+    assert!(requested >= live && live >= 8 * count);
 }

@@ -232,17 +232,15 @@ fn merge_source_table(
     }
 }
 
-/// A symbol's bit in the merged-symbol bitset. Binder symbols and transient
-/// symbols are each dense from zero, so they interleave (a transient id's
-/// own value would address bit 2^31).
+/// A bounded negative filter. A file's identities can start far from
+/// zero. Only the low bits are needed here, even for transient symbols.
+/// Symbols that share a bit are distinguished by the full key in the map.
+pub(crate) const MERGE_WORDS: usize = 1 << 13;
+
 #[inline]
-fn merged_symbol_bit(symbol: SymbolId) -> usize {
-    let raw = symbol.index();
-    if raw & tsc_types::TRANSIENT_SYMBOL_BIT != 0 {
-        ((raw & !tsc_types::TRANSIENT_SYMBOL_BIT) as usize) * 2 + 1
-    } else {
-        (raw as usize) * 2
-    }
+fn merged_symbol_bit(symbol: SymbolId) -> (usize, u64) {
+    let position = symbol.position() as usize;
+    ((position / 64) % MERGE_WORDS, 1 << (position % 64))
 }
 
 impl<'a> CheckerState<'a> {
@@ -250,14 +248,9 @@ impl<'a> CheckerState<'a> {
     /// tsc-hash: d38909f3d76db468de6e0df4d57914bb34e5d0049669cfa184e092e62378ddf5
     /// tsc-span: _tsc.js:49932-49935
     pub fn get_merged_symbol(&self, symbol: SymbolId) -> SymbolId {
-        // tsgo reads `symbol.MergeId != 0` before its map; the bit answers
-        // the common case without a hash.
-        let index = merged_symbol_bit(symbol);
-        let merged = self
-            .merged_symbol_bits
-            .get(index / 64)
-            .is_some_and(|word| word & (1 << (index % 64)) != 0);
-        if !merged {
+        let (word, bit) = merged_symbol_bit(symbol);
+        if self.merged_symbol_bits[word] & bit == 0 {
+            debug_assert!(!self.merged_symbols.contains_key(&symbol));
             return symbol;
         }
         self.merged_symbols.get(&symbol).copied().unwrap_or(symbol)
@@ -272,11 +265,8 @@ impl<'a> CheckerState<'a> {
     /// lib-binder symbol) is never mutated (lib-loading L3 invariant:
     /// file binders are read-only after bind).
     fn record_merged_symbol(&mut self, target: SymbolId, source: SymbolId) {
-        let index = merged_symbol_bit(source);
-        if self.merged_symbol_bits.len() <= index / 64 {
-            self.merged_symbol_bits.resize(index / 64 + 1, 0);
-        }
-        self.merged_symbol_bits[index / 64] |= 1 << (index % 64);
+        let (word, bit) = merged_symbol_bit(source);
+        self.merged_symbol_bits[word] |= bit;
         self.merged_symbols.insert(source, target);
         self.merged_symbol_sources
             .entry(target)

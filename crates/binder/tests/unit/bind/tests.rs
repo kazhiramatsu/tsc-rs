@@ -428,6 +428,37 @@ fn narrowing_switch_creates_switch_clause_nodes() {
 }
 
 #[test]
+fn declaration_assignments_keep_loop_heads_and_ordinary_writes_distinct() {
+    let mut source = parse(
+        "let x = 1; const [,y] = [2,3]; x = y; for (const k in {}) {} for (const z of []) {}",
+    );
+    let binder = bind(&mut source);
+    let assignments = binder
+        .flow
+        .nodes()
+        .iter()
+        .filter(|flow| flow.flags.intersects(tsc_types::FlowFlags::ASSIGNMENT))
+        .map(|flow| {
+            (
+                kind_of(binder.source, flow.payload_node().unwrap()),
+                flow.is_declaration_assignment(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        assignments,
+        [
+            (SyntaxKind::VariableDeclaration, true),
+            (SyntaxKind::OmittedExpression, false),
+            (SyntaxKind::BindingElement, true),
+            (SyntaxKind::Identifier, false),
+            (SyntaxKind::VariableDeclaration, false),
+            (SyntaxKind::VariableDeclaration, false),
+        ]
+    );
+}
+
+#[test]
 fn assignment_creates_flow_mutation_and_stamps_references() {
     // bindAssignmentTargetFlow (43462) + the Identifier flowNode
     // stamp in bindWorker.

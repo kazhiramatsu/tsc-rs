@@ -1,8 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use hashbrown::hash_table::{Entry, HashTable};
-use indexmap::{set, IndexSet};
-use rustc_hash::{FxBuildHasher, FxHasher};
+use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 use tsc_store::InlineOrBox;
 use tsc_types::{EscapedName, JsStr, JsString, SymbolId};
@@ -65,19 +64,44 @@ impl NameKey for &JsString {
 /// Ordered escaped-name identity storage. Only canonical JavaScript strings
 /// can cross the public query boundary; byte borrowing is an internal detail.
 /// In particular, arbitrary noncanonical WTF-8 bytes cannot silently miss.
-#[derive(Clone, Debug, Default)]
-// Iteration follows insertion order, never the hash, so the faster
-// lookup-only hasher changes no observable order.
-//
-// The map is boxed and allocated on the first write: most symbols never own
-// members or exports, and a binder `Symbol` carries three tables, so an
-// empty table costs one pointer instead of a whole inline map (memory
-// bandwidth is a measured cost of the parallel checkers).
-pub struct SymbolTable(Option<Box<SymbolMap>>);
+#[derive(Clone)]
+pub struct SymbolTable(TableStorage);
+
+/// Most nonempty scopes have just one or two entries. A repeated key
+/// denotes one entry: only the first value is live in that case. The
+/// second key can change only here, as callers can mutate values alone.
+#[derive(Clone)]
+enum TableStorage {
+    Inline([(EscapedName, SymbolId); 2]),
+    Map(Option<Box<SymbolMap>>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<SymbolTable>() == 16);
+
+impl Default for SymbolTable {
+    fn default() -> Self {
+        Self(TableStorage::Map(None))
+    }
+}
+
+impl std::fmt::Debug for SymbolTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SymbolTable(")?;
+        if matches!(self.0, TableStorage::Map(None)) {
+            f.write_str("None")?;
+        } else {
+            f.write_str("Some(")?;
+            f.debug_map().entries(self.iter()).finish()?;
+            f.write_str(")")?;
+        }
+        f.write_str(")")
+    }
+}
 
 /// The locals of a scope that has locals and no entry: a bound file keeps
 /// only the tables with entries ([`crate::BindData::locals`]).
-pub static EMPTY_SYMBOL_TABLE: SymbolTable = SymbolTable(None);
+pub static EMPTY_SYMBOL_TABLE: SymbolTable = SymbolTable(TableStorage::Map(None));
 
 /// An insertion-ordered name -> symbol map: the entries in one vector and,
 /// once the map has [`INDEXED_FROM`] entries, a boxed hash table of their
@@ -88,11 +112,9 @@ pub static EMPTY_SYMBOL_TABLE: SymbolTable = SymbolTable(None);
 /// so a large program holds millions of entries; most maps are small, and a
 /// small one uses a fingerprint to reject misses before scanning its entries.
 ///
-/// The first [`INLINE_ENTRIES`] entries live in the map itself: most binder
-/// tables (a scope's locals, a symbol's members or exports) hold one or two
-/// entries — two of three on the largest bench project, four of five on the
-/// smallest — and such a table is then this one block instead of the map and
-/// a separate vector of four slots.
+/// An explicitly reserved map can still keep [`INLINE_ENTRIES`] entries
+/// without a separate vector. An unreserved table stays inline until it
+/// grows beyond this size.
 #[derive(Default)]
 struct SymbolMap {
     entries: EntryVec,
@@ -311,27 +333,13 @@ impl SymbolMap {
     }
 }
 
-impl std::fmt::Debug for SymbolMap {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_map()
-            .entries(self.entries.iter().map(|(name, symbol)| (name, symbol)))
-            .finish()
-    }
-}
-
-// Map equality: the same names bound to the same symbols, in any order.
-// Whether the map was ever allocated is a storage detail: an unallocated
-// table and an allocated empty one hold the same entries.
+// Equality is independent of insertion order and storage.
 impl PartialEq for SymbolTable {
     fn eq(&self, other: &Self) -> bool {
-        let (this, other) = (self.map(), other.map());
-        this.len() == other.len()
-            && this.entries.iter().all(|(name, symbol)| {
-                other
-                    .find(*name)
-                    .is_some_and(|(_, entry)| entry.1 == *symbol)
-            })
+        self.len() == other.len()
+            && self
+                .iter()
+                .all(|(name, symbol)| other.get(name) == Some(symbol))
     }
 }
 
@@ -350,106 +358,190 @@ pub type ValuesMut<'a> =
     std::iter::Map<EntriesMut<'a>, fn(&'a mut (EscapedName, SymbolId)) -> &'a mut SymbolId>;
 pub type IntoIter = smallvec::IntoIter<[(EscapedName, SymbolId); INLINE_ENTRIES]>;
 
-fn empty_symbol_map() -> &'static SymbolMap {
-    static EMPTY: std::sync::OnceLock<SymbolMap> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(SymbolMap::default)
+/// Classifiable names in insertion order. An escaped name is already
+/// a four-byte identity. Keep that identity directly in the hash table
+/// as well as the vector, so neither cached hashes nor offsets are needed.
+#[derive(Clone, Default)]
+pub struct EscapedNameSet {
+    names: Vec<EscapedName>,
+    index: HashTable<EscapedName>,
 }
-
-/// Ordered classifiable-name membership with the same canonical query
-/// boundary as `SymbolTable`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EscapedNameSet(IndexSet<EscapedName, FxBuildHasher>);
 
 impl EscapedNameSet {
     pub fn new() -> Self {
         Self::default()
     }
+
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.names.len()
     }
+
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.names.is_empty()
     }
+
     pub fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional);
+        self.names.reserve(additional);
+        self.index.reserve(additional, |&name| hash_name(name));
     }
+
     pub fn insert(&mut self, name: EscapedName) -> bool {
-        self.0.insert(name)
+        match self
+            .index
+            .entry(hash_name(name), |&x| x == name, |&x| hash_name(x))
+        {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(slot) => {
+                self.names.push(name);
+                slot.insert(name);
+                true
+            }
+        }
     }
+
     pub fn contains(&self, name: impl NameKey) -> bool {
-        self.0.contains(&name.name())
+        let name = name.name();
+        self.index.find(hash_name(name), |&x| x == name).is_some()
     }
-    pub fn iter(&self) -> set::Iter<'_, EscapedName> {
-        self.0.iter()
+
+    pub fn iter(&self) -> std::slice::Iter<'_, EscapedName> {
+        self.names.iter()
+    }
+}
+
+impl PartialEq for EscapedNameSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|name| other.contains(name))
+    }
+}
+
+impl std::fmt::Debug for EscapedNameSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EscapedNameSet(")?;
+        f.debug_set().entries(self.iter()).finish()?;
+        f.write_str(")")
     }
 }
 
 impl IntoIterator for EscapedNameSet {
     type Item = EscapedName;
-    type IntoIter = set::IntoIter<EscapedName>;
+    type IntoIter = std::vec::IntoIter<EscapedName>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.names.into_iter()
     }
 }
 
 impl SymbolTable {
     /// Bytes this table owns on the heap, for memory accounting.
     pub fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |map| {
-            let vector = if map.entries.spilled() {
-                map.entries.capacity() * std::mem::size_of::<(EscapedName, SymbolId)>()
-            } else {
-                0
-            };
-            std::mem::size_of::<SymbolMap>()
-                + vector
-                + map.positions.as_boxed().map_or(0, |positions| {
-                    std::mem::size_of::<HashTable<u32>>()
-                        + positions.capacity() * (std::mem::size_of::<u32>() + 1)
-                })
-        })
+        let TableStorage::Map(Some(map)) = &self.0 else {
+            return 0;
+        };
+        let vector = if map.entries.spilled() {
+            map.entries.capacity() * std::mem::size_of::<(EscapedName, SymbolId)>()
+        } else {
+            0
+        };
+        std::mem::size_of::<SymbolMap>()
+            + vector
+            + map.positions.as_boxed().map_or(0, |positions| {
+                std::mem::size_of::<HashTable<u32>>()
+                    + positions.capacity() * (std::mem::size_of::<u32>() + 1)
+            })
     }
 
     pub fn new() -> Self {
         Self::default()
     }
     #[inline]
-    fn map(&self) -> &SymbolMap {
+    fn entries(&self) -> &[(EscapedName, SymbolId)] {
         match &self.0 {
-            Some(map) => map,
-            None => empty_symbol_map(),
+            TableStorage::Inline(pair) => &pair[..1 + usize::from(pair[0].0 != pair[1].0)],
+            TableStorage::Map(Some(map)) => &map.entries,
+            TableStorage::Map(None) => &[],
         }
     }
-    #[inline]
-    fn map_mut(&mut self) -> &mut SymbolMap {
-        self.0.get_or_insert_with(Box::default)
+
+    fn entries_mut(&mut self) -> &mut [(EscapedName, SymbolId)] {
+        match &mut self.0 {
+            TableStorage::Inline(pair) => {
+                let len = 1 + usize::from(pair[0].0 != pair[1].0);
+                &mut pair[..len]
+            }
+            TableStorage::Map(map) => &mut map.get_or_insert_with(Box::default).entries,
+        }
     }
+
+    fn map_mut(&mut self) -> &mut SymbolMap {
+        if let TableStorage::Inline(pair) = self.0 {
+            let len = 1 + usize::from(pair[0].0 != pair[1].0);
+            self.0 = TableStorage::Map(Some(Box::new(SymbolMap {
+                entries: EntryVec::from_slice(&pair[..len]),
+                positions: InlineOrBox::inline(name_bit(pair[0].0) | name_bit(pair[1].0)),
+            })));
+        }
+        let TableStorage::Map(map) = &mut self.0 else {
+            unreachable!()
+        };
+        map.get_or_insert_with(Box::default)
+    }
+
     pub fn len(&self) -> usize {
-        self.map().len()
+        match &self.0 {
+            TableStorage::Inline([a, b]) => 1 + usize::from(a.0 != b.0),
+            TableStorage::Map(map) => map.as_deref().map_or(0, SymbolMap::len),
+        }
     }
     pub fn is_empty(&self) -> bool {
-        self.map().is_empty()
+        match &self.0 {
+            TableStorage::Inline(_) => false,
+            TableStorage::Map(map) => map.as_deref().is_none_or(SymbolMap::is_empty),
+        }
     }
     pub fn clear(&mut self) {
-        // Dropping the map keeps the cleared table at pointer size, exactly
-        // like a table that was never written.
-        self.0 = None;
+        self.0 = TableStorage::Map(None);
     }
+
+    /// A hint before the binder declares a list of members. A short
+    /// list fits a fresh table, and an existing table can grow on
+    /// demand if the declarations actually introduce new names.
+    pub(crate) fn reserve_declarations(&mut self, count: usize) {
+        if count > INLINE_ENTRIES {
+            self.reserve(count);
+        }
+    }
+
     pub fn reserve(&mut self, additional: usize) {
-        if additional > 0 {
+        if additional > 0
+            && !(matches!(self.0, TableStorage::Inline(_)) && additional == 1 && self.len() == 1)
+        {
             self.map_mut().reserve(additional);
         }
     }
 
+    #[inline]
     pub fn get(&self, key: impl NameKey) -> Option<&SymbolId> {
-        let (_, entry) = self.0.as_deref()?.find(key.name())?;
-        Some(&entry.1)
+        self.get_full(key).map(|(_, _, value)| value)
     }
 
     pub fn get_mut(&mut self, key: impl NameKey) -> Option<&mut SymbolId> {
-        let map = self.0.as_deref_mut()?;
-        let position = map.position(key.name())?;
-        Some(&mut map.entries[position].1)
+        match &mut self.0 {
+            TableStorage::Inline([first, second]) => {
+                let name = key.name();
+                if name == first.0 {
+                    Some(&mut first.1)
+                } else if name == second.0 {
+                    Some(&mut second.1)
+                } else {
+                    None
+                }
+            }
+            TableStorage::Map(map) => {
+                let map = map.as_deref_mut()?;
+                let position = map.position(key.name())?;
+                Some(&mut map.entries[position].1)
+            }
+        }
     }
 
     pub fn contains_key(&self, key: impl NameKey) -> bool {
@@ -457,50 +549,98 @@ impl SymbolTable {
     }
 
     pub fn shift_remove(&mut self, key: impl NameKey) -> Option<SymbolId> {
-        self.0.as_deref_mut()?.shift_remove(key.name())
+        match &mut self.0 {
+            TableStorage::Map(map) => map.as_deref_mut()?.shift_remove(key.name()),
+            TableStorage::Inline([a, b]) => {
+                let name = key.name();
+                if name == a.0 {
+                    let value = a.1;
+                    if a.0 == b.0 {
+                        // An emptied map still interns text keys until clear().
+                        self.0 = TableStorage::Map(Some(Box::default()));
+                    } else {
+                        *a = *b;
+                    }
+                    Some(value)
+                } else if name == b.0 {
+                    let value = b.1;
+                    *b = *a;
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
+    #[inline]
     pub fn get_full(&self, key: impl NameKey) -> Option<(usize, &EscapedName, &SymbolId)> {
-        let (position, (name, symbol)) = self.0.as_deref()?.find(key.name())?;
-        Some((position, name, symbol))
+        match &self.0 {
+            TableStorage::Map(map) => {
+                let (position, (name, symbol)) = map.as_deref()?.find(key.name())?;
+                Some((position, name, symbol))
+            }
+            TableStorage::Inline([first, second]) => {
+                let name = key.name();
+                if name == first.0 {
+                    Some((0, &first.0, &first.1))
+                } else if name == second.0 {
+                    Some((1, &second.0, &second.1))
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn get_index(&self, index: usize) -> Option<(&EscapedName, &SymbolId)> {
-        self.map()
-            .entries
+        self.entries()
             .get(index)
             .map(|(name, symbol)| (name, symbol))
     }
 
     pub fn insert(&mut self, key: EscapedName, value: SymbolId) -> Option<SymbolId> {
-        self.map_mut().insert(key, value)
+        match &mut self.0 {
+            TableStorage::Map(Some(map)) => return map.insert(key, value),
+            TableStorage::Inline([a, _]) if a.0 == key => {
+                return Some(std::mem::replace(&mut a.1, value));
+            }
+            TableStorage::Inline([_, b]) if b.0 == key => {
+                return Some(std::mem::replace(&mut b.1, value));
+            }
+            _ => {}
+        }
+        self.insert_absent(key, value);
+        None
     }
 
     /// Insert after a miss in this table, with no intervening table writes.
     pub(crate) fn insert_absent(&mut self, key: EscapedName, value: SymbolId) {
-        self.map_mut().insert_absent(key, value);
+        debug_assert!(self.get(key).is_none());
+        match &mut self.0 {
+            TableStorage::Map(None) => self.0 = TableStorage::Inline([(key, value); 2]),
+            TableStorage::Inline([first, second]) if first.0 == second.0 => *second = (key, value),
+            TableStorage::Map(Some(map)) => map.insert_absent(key, value),
+            TableStorage::Inline(_) => self.map_mut().insert_absent(key, value),
+        }
     }
 
     pub fn iter(&self) -> Iter<'_> {
-        self.map()
-            .entries
-            .iter()
-            .map(|(name, symbol)| (name, symbol))
+        self.entries().iter().map(|(name, symbol)| (name, symbol))
     }
     pub fn iter_mut(&mut self) -> IterMut<'_> {
-        self.map_mut()
-            .entries
+        self.entries_mut()
             .iter_mut()
             .map(|(name, symbol)| (&*name, symbol))
     }
     pub fn keys(&self) -> Keys<'_> {
-        self.map().entries.iter().map(|(name, _)| name)
+        self.entries().iter().map(|(name, _)| name)
     }
     pub fn values(&self) -> Values<'_> {
-        self.map().entries.iter().map(|(_, symbol)| symbol)
+        self.entries().iter().map(|(_, symbol)| symbol)
     }
     pub fn values_mut(&mut self) -> ValuesMut<'_> {
-        self.map_mut().entries.iter_mut().map(|(_, symbol)| symbol)
+        self.entries_mut().iter_mut().map(|(_, symbol)| symbol)
     }
 }
 
@@ -516,10 +656,12 @@ impl Extend<(EscapedName, SymbolId)> for SymbolTable {
     fn extend<T: IntoIterator<Item = (EscapedName, SymbolId)>>(&mut self, iter: T) {
         let mut iter = iter.into_iter().peekable();
         if iter.peek().is_some() {
-            let map = self.map_mut();
-            map.reserve(iter.size_hint().0);
+            let additional = iter.size_hint().0;
+            if additional > INLINE_ENTRIES.saturating_sub(self.len()) {
+                self.reserve(additional);
+            }
             for (name, symbol) in iter {
-                map.insert(name, symbol);
+                self.insert(name, symbol);
             }
         }
     }
@@ -530,8 +672,12 @@ impl IntoIterator for SymbolTable {
     type IntoIter = IntoIter;
     fn into_iter(self) -> Self::IntoIter {
         match self.0 {
-            Some(map) => map.entries.into_iter(),
-            None => EntryVec::new().into_iter(),
+            TableStorage::Inline(pair) => {
+                let len = 1 + usize::from(pair[0].0 != pair[1].0);
+                EntryVec::from_slice(&pair[..len]).into_iter()
+            }
+            TableStorage::Map(Some(map)) => map.entries.into_iter(),
+            TableStorage::Map(None) => EntryVec::new().into_iter(),
         }
     }
 }
@@ -560,21 +706,15 @@ impl<Q: NameKey> std::ops::Index<Q> for SymbolTable {
 }
 
 impl EscapedNameSet {
-    /// IndexSet's public entry capacity, plus an estimated hash index.
-    /// The dense entries carry both a cached hash and an EscapedName.
+    /// Entry storage plus the hash table, including its control bytes.
     pub fn memory_usage(&self) -> (usize, usize, usize) {
-        let record = std::mem::size_of::<(usize, EscapedName)>();
-        let cap = self.0.capacity();
-        let buckets = if cap == 0 {
-            0
-        } else {
-            (cap + 1).next_power_of_two()
-        };
-        let controls = if cap == 0 { 0 } else { buckets + 16 };
+        let size = std::mem::size_of::<EscapedName>();
+        let table = self.index.allocation_size();
+        let controls = table.saturating_sub(self.index.num_buckets() * size);
         (
-            self.0.len(),
-            self.0.len() * (record + std::mem::size_of::<usize>()) + controls,
-            cap * record + buckets * std::mem::size_of::<usize>() + controls,
+            self.len(),
+            self.len() * 2 * size + controls,
+            self.names.capacity() * size + table,
         )
     }
 }

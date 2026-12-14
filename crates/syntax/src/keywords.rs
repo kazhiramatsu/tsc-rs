@@ -1,7 +1,4 @@
-// tsgo textToKeyword, with a collision-free, length-indexed hash.
-// Seeds are independently searched for this keyword set. Compile-time table
-// construction rejects collisions; the final byte comparison rejects all
-// non-keywords, including Unicode identifiers and same-prefix misspellings.
+// tsgo textToKeyword over the bytes of an identifier.
 use crate::SyntaxKind;
 
 const KEYWORDS: &[(&str, SyntaxKind)] = &[
@@ -92,25 +89,66 @@ const KEYWORDS: &[(&str, SyntaxKind)] = &[
     ("yield", SyntaxKind::YieldKeyword),
 ];
 
-const MULTIPLIERS: [u32; 12] = [
-    0x00000000, 0x00000000, 0x34131339, 0x2fefa5fd, 0x50ba21c1, 0x1db3b0e7, 0xb68d5f79, 0x8e80c45d,
-    0xd172aa39, 0x2ece0341, 0x79d29c8d, 0x73b6dfc3,
-];
-
-#[inline]
-const fn keyword_slot(bytes: &[u8]) -> usize {
-    let length = bytes.len();
-    let key = bytes[0] as u32 | ((bytes[1] as u32) << 8) | ((bytes[length - 1] as u32) << 16);
-    ((length - 2) << 6) | ((key.wrapping_mul(MULTIPLIERS[length]) >> 26) as usize)
+#[derive(Clone, Copy)]
+struct Keyword {
+    head: u64,
+    tail: u32,
+    kind: SyntaxKind,
+    len: u8,
 }
 
-const KEYWORD_SLOTS: [u8; 10 * 64] = {
-    let mut slots = [0; 10 * 64];
+// The first eight bytes in little-endian order, shifted up for shorter
+// words. The multiplier was found by testing this keyword set for
+// collisions. A match compares the length and all bytes, including the
+// last four bytes of a long word.
+const fn keyword_slot(head: u64) -> usize {
+    (head.wrapping_mul(0x7131_db4d_ec8e_276d) >> 56) as usize
+}
+
+const fn short_head(bytes: &[u8]) -> u64 {
+    let mut head = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        head = (head >> 8) | ((bytes[i] as u64) << 56);
+        i += 1;
+    }
+    head
+}
+
+const fn tail(bytes: &[u8], len: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[len - 4],
+        bytes[len - 3],
+        bytes[len - 2],
+        bytes[len - 1],
+    ])
+}
+
+const KEYWORD_SLOTS: [Keyword; 256] = {
+    let mut slots = [Keyword {
+        head: 0,
+        tail: 0,
+        kind: SyntaxKind::Unknown,
+        len: 0,
+    }; 256];
     let mut index = 0;
     while index < KEYWORDS.len() {
-        let slot = keyword_slot(KEYWORDS[index].0.as_bytes());
-        assert!(slots[slot] == 0, "keyword hash collision");
-        slots[slot] = index as u8 + 1;
+        let (word, kind) = KEYWORDS[index];
+        let bytes = word.as_bytes();
+        let len = bytes.len();
+        assert!(len >= 2 && len <= 11);
+        let head = match bytes.first_chunk::<8>() {
+            Some(&first) => u64::from_le_bytes(first),
+            None => short_head(bytes),
+        };
+        let slot = keyword_slot(head);
+        assert!(slots[slot].len == 0, "keyword hash collision");
+        slots[slot] = Keyword {
+            head,
+            tail: if len > 8 { tail(bytes, len) } else { 0 },
+            kind,
+            len: len as u8,
+        };
         index += 1;
     }
     slots
@@ -118,27 +156,60 @@ const KEYWORD_SLOTS: [u8; 10 * 64] = {
 
 #[inline]
 pub(crate) fn keyword_kind(text: &str) -> Option<SyntaxKind> {
-    keyword_kind_bytes(text.as_bytes())
+    keyword_prefix(text.as_bytes(), text.len())
 }
 
-/// An ASCII scanner run already has a byte range; keyword recognition needs
-/// no UTF-8 boundary checks or conversion of that range into a string.
-#[inline]
-pub(crate) fn keyword_kind_bytes(bytes: &[u8]) -> Option<SyntaxKind> {
-    if !(2..=11).contains(&bytes.len()) {
+/// Match the first `len` bytes of `source`. The scanner can supply the
+/// remaining source, so even short identifiers normally take one load.
+/// The shift discards any bytes following the identifier.
+#[inline(always)]
+pub(crate) fn keyword_prefix(source: &[u8], len: usize) -> Option<SyntaxKind> {
+    debug_assert!(len <= source.len());
+    if !(2..=11).contains(&len) {
         return None;
     }
-    let index = KEYWORD_SLOTS[keyword_slot(bytes)];
-    if index == 0 {
+    let head = match source.first_chunk::<8>() {
+        Some(&first) => u64::from_le_bytes(first) << (8usize.saturating_sub(len) * 8),
+        None => short_head(&source[..len]),
+    };
+    let entry = KEYWORD_SLOTS[keyword_slot(head)];
+    // Test the head and length together. The tail needs a separate
+    // check only for a possible match longer than eight bytes.
+    if (entry.head != head) | (entry.len as usize != len) {
         return None;
     }
-    let (word, kind) = KEYWORDS[index as usize - 1];
-    (bytes == word.as_bytes()).then_some(kind)
+    if len > 8 && tail(source, len) != entry.tail {
+        return None;
+    }
+    Some(entry.kind)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyword_recognition_ignores_bytes_after_the_token() {
+        for &(word, kind) in KEYWORDS {
+            for trailing in [0, b'a', b'_', 0xff] {
+                let mut text = word.as_bytes().to_vec();
+                text.extend([trailing; 10]);
+                assert_eq!(keyword_prefix(&text, word.len()), Some(kind));
+                for i in 0..word.len() {
+                    let old = text[i];
+                    for byte in 0..=u8::MAX {
+                        text[i] = byte;
+                        let expected = KEYWORDS
+                            .iter()
+                            .find(|(word2, _)| word2.as_bytes() == &text[..word.len()])
+                            .map(|&(_, kind)| kind);
+                        assert_eq!(keyword_prefix(&text, word.len()), expected);
+                    }
+                    text[i] = old;
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_keyword_and_near_miss() {

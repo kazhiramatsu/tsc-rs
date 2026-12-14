@@ -46,11 +46,15 @@ compile_error!("arena-shuffle is debug/test-harness instrumentation only");
 
 mod arenas;
 mod handles;
+#[cfg(target_pointer_width = "64")]
+mod header_or_box;
 mod memory;
 mod scratch;
 
 pub use arenas::{report, ArenaCell, ArenaStats, FrozenArena, LocalArena, Owned, SharedArena};
 pub use handles::{Bytes, List, ListHeader, Ref, Span};
+#[cfg(target_pointer_width = "64")]
+pub use header_or_box::HeaderOrBox;
 pub use memory::{owner_of, BlockAllocator, Reservation, BLOCK_BYTES, RESERVE_BYTES};
 pub use scratch::{ScratchArena, ScratchCell, ScratchScope, ScratchVec};
 

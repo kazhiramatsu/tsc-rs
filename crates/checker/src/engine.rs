@@ -136,24 +136,16 @@ impl<'a> CheckerState<'a> {
     /// (64773; the others live in isRelatedTo at 65150/65197).
     pub fn is_type_related_to(
         &mut self,
-        mut source: TypeId,
-        mut target: TypeId,
+        source: TypeId,
+        target: TypeId,
         relation: RelationKind,
     ) -> CheckResult<bool> {
-        if self.tables.is_fresh_literal_type(source) {
-            source = self
-                .tables
-                .type_of(source)
-                .regular_type()
-                .expect("fresh literals have regular links");
+        // Identical inputs still compare equal after regularizing both.
+        if source == target {
+            return Ok(true);
         }
-        if self.tables.is_fresh_literal_type(target) {
-            target = self
-                .tables
-                .type_of(target)
-                .regular_type()
-                .expect("fresh literals have regular links");
-        }
+        let source = self.regular_relation_operand(source);
+        let target = self.regular_relation_operand(target);
         if source == target {
             return Ok(true);
         }
@@ -183,6 +175,19 @@ impl<'a> CheckerState<'a> {
                 || self.is_simple_type_related_to(source, target, relation)?
             {
                 return Ok(true);
+            }
+            // For object -> primitive, isRelatedTo stops before normalization.
+            // In this verdict-only call it just repeats the simple probes above
+            // (including Comparable's reverse probe), without consulting or
+            // populating the relation cache. Keep the profiler's visit count.
+            if self.tables.flags_of(source) == TypeFlags::OBJECT
+                && self
+                    .tables
+                    .flags_of(target)
+                    .intersects(TypeFlags::PRIMITIVE)
+            {
+                self.count_relation_visit();
+                return Ok(false);
             }
         } else if !(self.tables.flags_of(source) | self.tables.flags_of(target)).intersects(
             TypeFlags::from_bits(
@@ -214,7 +219,7 @@ impl<'a> CheckerState<'a> {
                 /*ignore_constraints*/ false,
             )?;
             perf::bump(PerfCounter::RelationLookups);
-            if let Some(related) = self.relations.cache(relation).get_canonical(&key) {
+            if let Some(related) = self.relations.cache_mut(relation).probe_canonical(&key) {
                 perf::bump(PerfCounter::RelationEntryFound);
                 perf::bump(PerfCounter::RelationReturnedCached);
                 return Ok(related.intersects(RelationComparisonResult::SUCCEEDED));
@@ -232,6 +237,13 @@ impl<'a> CheckerState<'a> {
             return self.check_type_related_to(source, target, relation);
         }
         Ok(false)
+    }
+
+    #[inline]
+    fn count_relation_visit(&mut self) {
+        if self.line_profile.count_relations {
+            self.profile_ops[crate::line_profile::OP_RELATIONS] += 1;
+        }
     }
 
     /// tsc-port: isSimpleTypeRelatedTo @6.0.3
@@ -259,8 +271,12 @@ impl<'a> CheckerState<'a> {
     ) -> CheckResult<bool> {
         let s = self.tables.flags_of(source).bits();
         let t = self.tables.flags_of(target).bits();
-        // tsrs H1.10; tsgo relater.go:205-280. For these flag families,
-        // only the final unknown-like target-union rule can succeed.
+        // tsgo relater.go:205-280. A structured source can only match
+        // any, unknown, non-primitive or an unknown-like union here. In
+        // the reverse direction a structured target needs any (including
+        // wildcard), never, a nullable source or the same union rule.
+        // Enum-literal unions carry an additional flag and go through
+        // the enum checks whenever the other operand can be an enum.
         const STRUCTURED: i32 = TypeFlags::OBJECT.bits()
             | TypeFlags::UNION.bits()
             | TypeFlags::INTERSECTION.bits()
@@ -269,7 +285,17 @@ impl<'a> CheckerState<'a> {
             | TypeFlags::INDEXED_ACCESS.bits()
             | TypeFlags::CONDITIONAL.bits()
             | TypeFlags::SUBSTITUTION.bits();
-        if (s | t) & !STRUCTURED == 0 {
+        const PLAIN_SOURCE: i32 = STRUCTURED
+            | TypeFlags::UNKNOWN.bits()
+            | TypeFlags::VOID.bits()
+            | TypeFlags::NON_PRIMITIVE.bits();
+        const SPECIAL_TARGET: i32 =
+            TypeFlags::ANY.bits() | TypeFlags::UNKNOWN.bits() | TypeFlags::NON_PRIMITIVE.bits();
+        const SPECIAL_SOURCE: i32 =
+            TypeFlags::ANY.bits() | TypeFlags::NEVER.bits() | TypeFlags::NULLABLE.bits();
+        if ((s & !PLAIN_SOURCE) | (t & SPECIAL_TARGET)) == 0
+            || ((t & !STRUCTURED) | (s & SPECIAL_SOURCE)) == 0
+        {
             let related = t & TypeFlags::UNION.bits() != 0
                 && matches!(
                     relation,
@@ -481,6 +507,37 @@ impl<'a> CheckerState<'a> {
         }
     }
 
+    #[inline]
+    fn regular_relation_operand(&self, ty: TypeId) -> TypeId {
+        if self.tables.is_fresh_literal_type(ty) {
+            self.tables
+                .type_of(ty)
+                .regular_type()
+                .expect("fresh literals have regular links")
+        } else {
+            ty
+        }
+    }
+
+    /// Every relation rejects unequal literal values before entering a
+    /// relation frame. A caller trying both directions or several kinds of
+    /// relation can use the same rejection for the whole pair. Different
+    /// enum members can have equal values, including across enum types.
+    #[inline]
+    pub(crate) fn unequal_value_literals(&self, a: TypeId, b: TypeId) -> bool {
+        let values =
+            TypeFlags::STRING_LITERAL | TypeFlags::NUMBER_LITERAL | TypeFlags::BIG_INT_LITERAL;
+        if a == b
+            || !self.tables.flags_of(a).intersects(values)
+            || !self.tables.flags_of(b).intersects(values)
+        {
+            return false;
+        }
+        let a = self.regular_relation_operand(a);
+        let b = self.regular_relation_operand(b);
+        a != b && self.compare_value_literals(a, b) == LiteralComparison::Unequal
+    }
+
     fn literal_values_equal(&self, source: TypeId, target: TypeId) -> bool {
         self.tables.literal_type_values_equal(source, target)
     }
@@ -593,11 +650,34 @@ impl<'a> CheckerState<'a> {
             return Ok(ty);
         }
         if !header.flags.intersects(
-            TypeFlags::FRESHABLE
-                | TypeFlags::UNION_OR_INTERSECTION
-                | TypeFlags::SUBSTITUTION
-                | TypeFlags::SIMPLIFIABLE,
+            TypeFlags::UNION_OR_INTERSECTION | TypeFlags::SUBSTITUTION | TypeFlags::SIMPLIFIABLE,
         ) && !header.object_flags.intersects(ObjectFlags::REFERENCE)
+        {
+            // A literal normalizes in at most one step. Its regular twin
+            // has the same flags and is itself a fixed point. Enum
+            // unions still go through union normalization.
+            if header.flags.intersects(TypeFlags::FRESHABLE) && header.fresh_type() == Some(ty) {
+                let regular = header
+                    .regular_type()
+                    .expect("fresh literals have regular links");
+                debug_assert_eq!(self.tables.flags_of(regular), header.flags);
+                debug_assert!(!self.tables.is_fresh_literal_type(regular));
+                return Ok(regular);
+            }
+            return Ok(ty);
+        }
+        // A non-deferred, non-tuple reference has just one remaining
+        // normalization step. A previous search for an equivalent base
+        // can already have established that this reference is final.
+        if header.flags == TypeFlags::OBJECT
+            && header
+                .object_flags
+                .contains(ObjectFlags::REFERENCE | ObjectFlags::IDENTICAL_BASE_TYPE_CALCULATED)
+            && !header
+                .object_flags
+                .intersects(ObjectFlags::IDENTICAL_BASE_TYPE_EXISTS)
+            && header.deferred_node_position() == 0
+            && !self.tables.is_tuple_type(ty)
         {
             return Ok(ty);
         }
@@ -953,17 +1033,23 @@ impl<'a> CheckerState<'a> {
         let overflow = checker.overflow_error_output(source, target)?;
         checker.recycle();
         if let Some(output) = overflow {
-            // Even a verdict-only probe publishes a fresh overflow at
-            // currentNode (64883-64888). Cached probes remain silent.
-            let mut diagnostic = self.create_error(
-                output.error_node,
-                &diagnostics::Excessive_complexity_comparing_types_0_and_1,
-                &[],
-            );
-            diagnostic.message = output.message;
-            self.push_error_diagnostic(diagnostic);
+            self.report_relation_overflow(output);
         }
         Ok(is_true(result))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_relation_overflow(&mut self, output: RelationErrorOutput) {
+        // Even a verdict-only probe publishes a fresh overflow at
+        // currentNode (64883-64888). Cached probes remain silent.
+        let mut diagnostic = self.create_error(
+            output.error_node,
+            &diagnostics::Excessive_complexity_comparing_types_0_and_1,
+            &[],
+        );
+        diagnostic.message = output.message;
+        self.push_error_diagnostic(diagnostic);
     }
 
     /// tsc-port: checkTypeRelatedTo @6.0.3 (reporting-mode result)
@@ -1453,6 +1539,20 @@ pub(crate) struct RelationWork {
     pub(crate) relation_count: i64,
 }
 
+impl RelationWork {
+    #[inline(never)]
+    fn clear_stacks(&mut self) {
+        self.maybe_keys.clear();
+        self.maybe_keys_set.clear();
+        self.source_stack.clear();
+        self.target_stack.clear();
+        self.maybe_count = 0;
+        self.source_depth = 0;
+        self.target_depth = 0;
+        self.expanding_flags = ExpandingFlags::NONE;
+    }
+}
+
 // A longer active prefix also has a hash index for cycle checks.
 const MAYBE_SCAN_LIMIT: usize = 32;
 
@@ -1529,14 +1629,19 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
 
     /// Retain the stack capacities. Diagnostic ownership ends with the walker.
     pub(crate) fn recycle(mut self) {
-        self.work.maybe_keys.clear();
-        self.work.maybe_keys_set.clear();
-        self.work.source_stack.clear();
-        self.work.target_stack.clear();
-        self.work.maybe_count = 0;
-        self.work.source_depth = 0;
-        self.work.target_depth = 0;
-        self.work.expanding_flags = ExpandingFlags::NONE;
+        // Every stack write follows push_active_key. Unwinding can reduce
+        // maybe_count, but the keys vector keeps its high-water mark. An
+        // empty vector means this walk never entered a recursive comparison.
+        if self.work.maybe_keys.is_empty() {
+            debug_assert!(self.work.source_stack.is_empty() && self.work.target_stack.is_empty());
+            debug_assert!(self.work.maybe_keys_set.is_empty());
+            debug_assert_eq!(self.work.maybe_count, 0);
+            debug_assert_eq!((self.work.source_depth, self.work.target_depth), (0, 0));
+            debug_assert!(self.work.expanding_flags == ExpandingFlags::NONE);
+        } else {
+            self.work.clear_stacks();
+        }
+        // Even a keyless walk may have exhausted its budget.
         self.work.overflow = false;
         self.work.relation_count = 0;
         self.st.relation_work_pool.push(self.work);
@@ -1607,6 +1712,7 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
 
     /// tsrs-native: owned result of checkTypeRelatedTo's fresh-overflow
     /// branch (64872-64890), shared by verdict and diagnostic entry points.
+    #[inline]
     fn overflow_error_output(
         &mut self,
         source: TypeId,
@@ -1615,6 +1721,18 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
         if !self.work.overflow {
             return Ok(None);
         }
+        self.fresh_overflow_error(source, target).map(Some)
+    }
+
+    // The full diagnostic and trace frame is needed only on a new
+    // complexity overflow. Replaying a cached failure does not enter it.
+    #[cold]
+    #[inline(never)]
+    fn fresh_overflow_error(
+        &mut self,
+        source: TypeId,
+        target: TypeId,
+    ) -> CheckResult<RelationErrorOutput> {
         // tsgo (relater.go:371-381): the only overflow left is the
         // complexity budget; 100 levels of nesting end in Maybe.
         let (depth, target_depth) = (self.work.source_depth, self.work.target_depth);
@@ -1641,12 +1759,12 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
         );
         let source_text = self.st.type_to_string(source)?;
         let target_text = self.st.type_to_string(target)?;
-        Ok(Some(RelationErrorOutput {
+        Ok(RelationErrorOutput {
             message: MessageChain::new_js(message, &[source_text, target_text]),
             related: Vec::new(),
             error_node: self.error_state.error_node.or(self.st.current_node),
             used_containing_message_chain: false,
-        }))
+        })
     }
 
     /// tsrs-native: relation-frame projection for tsc's direct
@@ -1730,6 +1848,7 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
     /// tsc-port: isRelatedTo @6.0.3
     /// tsc-hash: 47404a0f4ae9f5c59d0f972b7e338adbd1a9cbb8419eae7187f6415cd1d68fd5
     /// tsc-span: _tsc.js:65147-65247
+    #[inline]
     fn is_related_to_with_head(
         &mut self,
         original_source: TypeId,
@@ -1739,12 +1858,31 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
         head_message: Option<&'static DiagnosticMessage>,
         intersection_state: IntersectionState,
     ) -> CheckResult<Ternary> {
-        if self.st.line_profile.count_relations {
-            self.st.profile_ops[crate::line_profile::OP_RELATIONS] += 1;
-        }
+        self.st.count_relation_visit();
         if original_source == original_target {
             return Ok(Ternary::TRUE);
         }
+        self.relate_distinct_types(
+            original_source,
+            original_target,
+            recursion_flags,
+            report_errors,
+            head_message,
+            intersection_state,
+        )
+    }
+
+    // Keep the identity probe out of the full relation's stack frame.
+    #[inline(never)]
+    fn relate_distinct_types(
+        &mut self,
+        original_source: TypeId,
+        original_target: TypeId,
+        recursion_flags: RecursionFlags,
+        report_errors: bool,
+        head_message: Option<&'static DiagnosticMessage>,
+        intersection_state: IntersectionState,
+    ) -> CheckResult<Ternary> {
         if self.flags(original_source).intersects(TypeFlags::OBJECT)
             && self.flags(original_target).intersects(TypeFlags::PRIMITIVE)
         {
@@ -3760,7 +3898,12 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
             /*ignore_constraints*/ false,
         )?;
         perf::bump(PerfCounter::RelationLookups);
-        if let Some(entry) = self.st.relations.cache(self.relation).get_canonical(&id) {
+        if let Some(entry) = self
+            .st
+            .relations
+            .cache_mut(self.relation)
+            .probe_canonical(&id)
+        {
             perf::bump(PerfCounter::RelationEntryFound);
             // 65739-65741: a failed, non-overflow cached relation is
             // deliberately recomputed in reporting mode so the exact
@@ -3957,11 +4100,18 @@ impl<'r, 'a> RelationChecker<'r, 'a> {
     }
 
     fn has_active_key(&self, key: &CanonicalRelationKey) -> bool {
-        if self.work.maybe_count <= MAYBE_SCAN_LIMIT {
-            self.work.maybe_keys[..self.work.maybe_count].contains(key)
-        } else {
-            self.work.maybe_keys_set.contains(key)
+        if self.work.maybe_count > MAYBE_SCAN_LIMIT {
+            return self.work.maybe_keys_set.contains(key);
         }
+        let active = &self.work.maybe_keys[..self.work.maybe_count];
+        // Canonical pairs have a single representation. Check the variant
+        // of the search key once, outside the short scan.
+        if let CanonicalRelationKey::Compact(wanted) = key {
+            return active.iter().any(|candidate| {
+                matches!(candidate, CanonicalRelationKey::Compact(bits) if bits == wanted)
+            });
+        }
+        active.contains(key)
     }
 
     fn push_active_key(&mut self, key: &CanonicalRelationKey) {
@@ -4067,15 +4217,13 @@ impl<'a> CheckerState<'a> {
             return Ok(false);
         }
         if flags.intersects(TypeFlags::OBJECT) {
-            let members = self.structured_member_headers(ty)?;
+            let mut members = self.structured_member_headers(ty)?;
             let resolved = self.members_of(members);
             if resolved.has_signatures() || !resolved.index_infos().is_empty() {
                 return Ok(false);
             }
-            // A reference whose members are still deferred answers from its
-            // declarations' flags: the test needs no instantiated member.
-            // Only a reference can have a deferred table; every other
-            // object type goes straight on, without the call.
+            // Only a reference can have a deferred header. For any other
+            // object we already have the resolved member table.
             if self
                 .tables
                 .object_flags_of(ty)
@@ -4084,8 +4232,8 @@ impl<'a> CheckerState<'a> {
                 if let Some(weak) = self.deferred_reference_is_weak(ty)? {
                     return Ok(weak);
                 }
+                members = self.resolve_structured_type_members(ty)?;
             }
-            let members = self.resolve_structured_type_members(ty)?;
             return Ok(self.has_only_optional_properties(ty, members));
         }
         if flags.intersects(TypeFlags::SUBSTITUTION) {
@@ -5056,6 +5204,7 @@ impl<'a> CheckerState<'a> {
         Ok(false)
     }
 
+    #[inline(always)]
     fn get_recursion_target(&mut self, ty: TypeId) -> CheckResult<RecursionTarget> {
         let target = self.get_recursion_identity_target(ty)?;
         Ok(
@@ -5417,3 +5566,7 @@ mod relation_error_state_tests;
 #[cfg(test)]
 #[path = "../tests/unit/engine/identity_probe_tests.rs"]
 mod identity_probe_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/engine/simple_relation_tests.rs"]
+mod simple_relation_tests;

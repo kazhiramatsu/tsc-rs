@@ -448,6 +448,40 @@ fn deferred_reference_members_keep_identity_across_lookup_and_enumeration() {
 }
 
 #[test]
+fn finishing_a_reference_keeps_prior_lookups_in_declaration_order() {
+    with_state(
+        "interface Base<T> { base: T }
+         interface Box<T> { a: T; b: T; c: T; d: T; e: T; f: T; g: T; h: T; i: T; }
+         interface Child<T> extends Box<T>, Base<T> { own: T; }
+         declare let s: Box<string>;
+         declare let n: Box<number>;
+         declare let child: Child<boolean>;",
+        |state| {
+            // The second instantiation can follow the first one's name index.
+            for name in ["s", "n", "child"] {
+                let ty = annotation_type(state, name);
+                let get = |state: &mut CheckerState<'_>, key: &str| {
+                    state.get_property_of_object_type(ty, key).unwrap().unwrap()
+                };
+                let i = get(state, "i");
+                let b = get(state, "b");
+                let all = state.get_properties_of_type_full(ty).unwrap();
+                let own = usize::from(name == "child");
+                assert_eq!(all.len(), 9 + 2 * own);
+                // Inherited properties can be reordered by stable ordering.
+                if name != "child" {
+                    assert_eq!(all[1], b);
+                    assert_eq!(all[8], i);
+                }
+                assert!(all.contains(&b) && all.contains(&i));
+                assert_eq!(get(state, "i"), i);
+                assert_eq!(get(state, "b"), b);
+            }
+        },
+    );
+}
+
+#[test]
 fn deferred_reference_members_publish_each_frozen_identity_once() {
     use super::DeferredDeclaredMember;
 

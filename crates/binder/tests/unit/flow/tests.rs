@@ -67,6 +67,23 @@ fn a_frozen_arena_reads_every_kind_as_it_was_built() {
     let copy = arena.frozen();
     arena.freeze();
     for frozen in [&arena, &copy] {
+        for id in [
+            unreachable,
+            start,
+            assignment,
+            clause,
+            many,
+            one,
+            replaced,
+            reduce,
+            empty_reduce,
+            empty,
+        ] {
+            assert_eq!(
+                frozen.has_multiple_antecedents(frozen.flow(id)),
+                id == many || id == replaced,
+            );
+        }
         assert_eq!(frozen.payload(unreachable), FlowData::None);
         assert_eq!(frozen.payload(start), FlowData::None);
         assert_eq!(frozen.payload(assignment), FlowData::Node(node));

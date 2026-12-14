@@ -323,6 +323,11 @@ pub(crate) struct HashedName {
 }
 
 impl HashedName {
+    /// Share the hash with the recent member lookup in the checker.
+    pub(crate) fn hash(self) -> u64 {
+        self.hash
+    }
+
     pub fn new(name: EscapedName) -> Self {
         Self {
             name,
@@ -545,7 +550,7 @@ impl<S: std::ops::Deref<Target = [SymbolId]>> MemberTable<S> {
         self.get_hashed(binder, HashedName::new(name.name()))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn get_hashed(
         &self,
         binder: &ProgramBinder<'_>,
@@ -1273,11 +1278,11 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn published_layout_is_48_bytes_with_one_index_word() {
+    fn published_layout_is_32_bytes_with_one_index_word() {
         assert_eq!(std::mem::size_of::<MemberTable>(), 32);
-        assert_eq!(std::mem::size_of::<FrozenMembers>(), 24);
-        assert_eq!(std::mem::size_of::<ResolvedMembers>(), 48);
-        assert_eq!(std::mem::size_of::<MembersExtras>(), 48);
+        assert_eq!(std::mem::size_of::<FrozenMembers>(), 16);
+        assert_eq!(std::mem::size_of::<ResolvedMembers>(), 32);
+        assert_eq!(std::mem::size_of::<MembersExtras>(), 40);
     }
 
     #[test]

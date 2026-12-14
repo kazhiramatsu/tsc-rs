@@ -1279,6 +1279,41 @@ fn conflicting_private_union_property_bails_out() {
 }
 
 #[test]
+fn repeated_reductions_keep_both_intersection_verdicts_and_the_enclosing_union() {
+    crate::state::test_support::with_program_state(
+        &[(
+            "a.ts",
+            "declare let bad: { k: 1 } & { k: 2 };
+             declare let good: { a: 1 } & { b: 2 };
+             declare let mixed: ({ k: 1 } & { k: 2 }) | string;
+             declare let plain: string | number;",
+        )],
+        &CompilerOptions::default(),
+        |state| {
+            let mut annotation = |name| {
+                let node = find_probe_annotation(state.binder.source(0), name).unwrap();
+                state.get_type_from_type_node(node).unwrap()
+            };
+            let bad = annotation("bad");
+            let good = annotation("good");
+            let mixed = annotation("mixed");
+            let plain = annotation("plain");
+            let never = state.tables.intrinsics.never;
+            let string = state.tables.intrinsics.string;
+            assert_ne!(bad, never);
+            assert_ne!(mixed, string);
+            for _ in 0..2 {
+                assert_eq!(state.get_reduced_type(bad), Ok(never));
+                assert_eq!(state.get_reduced_type(good), Ok(good));
+                assert_eq!(state.get_reduced_type(mixed), Ok(string));
+                assert_eq!(state.get_reduced_type(plain), Ok(plain));
+                assert_eq!(state.get_reduced_apparent_type(plain), Ok(plain));
+            }
+        },
+    );
+}
+
+#[test]
 fn conflicting_private_intersection_reduces_to_never() {
     // The never-reduction consumer reads CONTAINS_PRIVATE off the
     // synthetic: A & B collapses, so the never assignment is clean.
@@ -2600,9 +2635,23 @@ fn settled_own_member_reads_preserve_deferral_replacement_and_module_gates() {
             let replacement = state
                 .binder
                 .create_symbol(tsc_types::SymbolFlags::PROPERTY, name);
+            let new_name = tsc_types::EscapedName::from_identifier_escaped_text("newlyAdded");
+            let new_symbol = state
+                .binder
+                .create_symbol(tsc_types::SymbolFlags::PROPERTY, new_name);
+            let new_key = crate::member_table::HashedName::new(new_name);
+            for _ in 0..2 {
+                assert_eq!(state.lookup_member(ty, members, new_key), None);
+                assert_eq!(
+                    state.get_property_of_type_full(ty, name).unwrap(),
+                    Some(full)
+                );
+            }
             let mut table = state.members_of(members).members.clone();
             table.insert(&state.binder, replacement);
+            table.insert(&state.binder, new_symbol);
             state.members_mut(members).members = table;
+            assert_eq!(state.lookup_member(ty, members, new_key), Some(new_symbol));
             assert_eq!(
                 state.get_resolved_property(source, ty, name).unwrap(),
                 Some(replacement)
@@ -2918,6 +2967,11 @@ fn hidden_type_only_export_ends_the_lookup() {
                 .binder
                 .node_symbol(state.binder.source(2).root)
                 .unwrap();
+            assert!(state
+                .links
+                .symbol_cold()
+                .type_only_export_star_map
+                .is_empty());
             let ty = state.get_type_of_symbol(module).unwrap();
             let global = state.global_object_type().unwrap();
             let shared = state
@@ -2925,6 +2979,11 @@ fn hidden_type_only_export_ends_the_lookup() {
                 .unwrap()
                 .unwrap();
             let members = state.resolve_structured_type_members(ty).unwrap();
+            assert!(!state
+                .links
+                .symbol_cold()
+                .type_only_export_star_map
+                .is_empty());
             let own = state
                 .members_of(members)
                 .members
@@ -2944,6 +3003,15 @@ fn hidden_type_only_export_ends_the_lookup() {
                     Ok(expected)
                 );
             }
+            state.links.clear_symbol_module_exports(module);
+            assert!(state
+                .links
+                .symbol_cold()
+                .type_only_export_star_map
+                .is_empty());
+            assert!(
+                !state.hidden_by_type_only_export_star(ty, state.binder.symbol(own).escaped_name)
+            );
         },
     );
 }
@@ -3115,6 +3183,23 @@ fn fixed_parameter_optional_slots_follow_strict_null_checks() {
                     .links
                     .overwrite_symbol_type_for_binding_element(0, synthetic, number);
                 assert_eq!(state.get_type_of_parameter(synthetic), Ok(number));
+                // One transient symbol can change its declaration. Several
+                // symbols can share a declaration but have different types.
+                let string = state.tables.intrinsics.string;
+                for pos in [0, 1, 0, 2, 0] {
+                    let param = state.signature_of(sig).parameters[pos];
+                    let declaration = state.binder.symbol(param).value_declaration;
+                    state.binder.symbol_mut(synthetic).value_declaration = declaration;
+                    state
+                        .links
+                        .overwrite_symbol_type_for_binding_element(0, synthetic, string);
+                    let ty = state.get_type_of_parameter(synthetic).unwrap();
+                    assert!(state.maybe_type_of_kind(ty, tsc_types::TypeFlags::STRING));
+                    assert_eq!(
+                        state.maybe_type_of_kind(ty, tsc_types::TypeFlags::UNDEFINED),
+                        strict && pos != 0
+                    );
+                }
             },
         );
     }

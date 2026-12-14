@@ -254,3 +254,53 @@ const observeEmoji: never = emoji;
         );
     });
 }
+
+#[test]
+fn template_groups_preserve_utf16_prefixes_and_overlapping_patterns() {
+    // Pinned tsgo aa8149273 accepts the three matched literals below and
+    // reports TS2322 for "abz-a", "", and "x" against this pattern union.
+    let text = r#"declare let integer: `ab${number}-a`;
+declare let other: `ab${string}-b`;
+declare let emoji: `x😀${string}!`;
+declare let short: `x${string}!`;
+"#;
+    with_state(text, |state| {
+        let integer = annotation(state, "integer");
+        let other = annotation(state, "other");
+        let emoji = annotation(state, "emoji");
+        let short = annotation(state, "short");
+        let groups = state
+            .template_prefix_groups(&[integer, other, emoji])
+            .unwrap();
+        assert_eq!(groups[&[97, 98]], [integer, other]);
+        assert_eq!(groups[&[120, 0xd83d]], [emoji]);
+        assert!(state.template_prefix_groups(&[integer, short]).is_none());
+
+        let mut patterns = vec![integer, other, emoji];
+        let mut keep = vec![];
+        for i in 0..16 {
+            patterns.push(state.tables.get_template_literal_type(
+                &[format!("p{i}"), String::new()],
+                &[state.tables.intrinsics.string],
+            ));
+            keep.push(
+                state
+                    .tables
+                    .get_string_literal_type(format!("q{i}").as_str()),
+            );
+        }
+        let mut types = patterns.clone();
+        for value in ["x😀!", "ab3-a", "ab4-b"] {
+            types.push(state.tables.get_string_literal_type(value));
+        }
+        for value in ["abz-a", "", "x"] {
+            keep.push(state.tables.get_string_literal_type(value));
+        }
+        types.extend_from_slice(&keep);
+        state
+            .remove_string_literals_matched_by_template_literals(&mut types)
+            .unwrap();
+        patterns.extend_from_slice(&keep);
+        assert_eq!(types, patterns);
+    });
+}

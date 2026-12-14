@@ -42,7 +42,7 @@ fn two_conditional_types_sharing_a_slot_read_their_own_branches() {
         );
         assert_ne!(a_branches, b_branches);
         // b's entry in a's slot, as if b had evicted a there.
-        let slot = a.index() as usize & (CONDITIONAL_BRANCH_SLOTS - 1);
+        let slot = a.position() as usize & (CONDITIONAL_BRANCH_SLOTS - 1);
         state.conditional_branches[slot] = ConditionalBranchSlot {
             ty: Some(b),
             true_type: Some(b_branches.0),

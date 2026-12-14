@@ -154,10 +154,20 @@ fn kept_recursion_entries_match_fresh_walks_at_every_depth() {
 fn normalization_gate_matches_the_full_loop_for_all_normalizing_kinds() {
     fn observe(worker: bool) -> (Vec<TypeId>, usize, u64, u64, Vec<u32>) {
         let source = r#"
+            enum Colors { Red, Green, Blue }
+            enum StringValues { Text = "x", Other = "y" }
+            enum Computed { Value = Math.random() }
             interface Box<T> { value: T }
             function f<T extends string, V extends unknown[], O, K extends keyof O>() {
                 var primitive: string;
                 var literal: 'x';
+                var numeric: 42;
+                var truth: true;
+                var large: 64n;
+                var color: Colors.Red;
+                var colors: Colors;
+                var text: StringValues.Text;
+                var computed: Computed.Value;
                 var parameter: T;
                 var reference: Box<T>;
                 var union: Box<T> | string;
@@ -215,6 +225,24 @@ fn normalization_gate_matches_the_full_loop_for_all_normalizing_kinds() {
                 .tables
                 .get_or_create_substitution_type(inputs[2], state.tables.intrinsics.string);
             inputs.push(substitution);
+            for name in [
+                "numeric", "truth", "large", "color", "colors", "text", "computed",
+            ] {
+                let regular = resolve(state, name);
+                inputs.push(regular);
+                inputs.push(state.tables.get_fresh_type_of_literal_type(regular));
+            }
+            // Include both a cold and a warm reference. Only the latter
+            // can already have a negative equivalent-base result.
+            let eager = state.get_normalized_type(inputs[3], false).unwrap();
+            let flags = state.tables.object_flags_of(eager);
+            assert!(flags.contains(
+                tsc_types::ObjectFlags::REFERENCE
+                    | tsc_types::ObjectFlags::IDENTICAL_BASE_TYPE_CALCULATED
+            ));
+            assert!(!flags.intersects(tsc_types::ObjectFlags::IDENTICAL_BASE_TYPE_EXISTS));
+            assert!(state.type_deferred_node(eager).is_none());
+            inputs.push(eager);
             let mut normalized = Vec::new();
             for ty in inputs {
                 for writing in [false, true] {
@@ -311,6 +339,23 @@ fn active_keys_follow_the_live_prefix_across_unwinds_and_frame_loans() {
         assert!(again.work.maybe_keys.is_empty());
         assert!(again.work.source_stack.is_empty() && again.work.target_stack.is_empty());
         assert!(again.error_state.error_chain.is_none());
+
+        // Release a live deep stack, then a keyless comparison. Both
+        // must give the next borrower an empty prefix and a clean budget.
+        let mut active = again;
+        for key in &keys {
+            active.push_active_key(key);
+        }
+        active.recycle();
+        let mut empty = identity_checker(state);
+        assert!(empty.work.maybe_keys.is_empty() && empty.work.maybe_keys_set.is_empty());
+        assert!(keys.iter().all(|key| !empty.has_active_key(key)));
+        empty.work.overflow = true;
+        empty.recycle();
+        let fresh = RelationChecker::new(state, RelationKind::Assignable, 9);
+        assert_eq!(fresh.work.relation_count, 9);
+        assert!(!fresh.work.overflow);
+        fresh.recycle();
     });
 }
 
@@ -545,6 +590,40 @@ fn large_union_trace_preserves_the_threshold_and_event_fields() {
         assert_eq!(args["targetId"], crate::tracing::trace_type_id(target));
         assert_eq!(args["targetSize"], 1001);
     });
+}
+
+#[test]
+fn object_to_primitive_probes_match_the_full_relation_frame() {
+    use crate::line_profile::{LineProfiler, OP_RELATIONS};
+
+    let text = "enum E { A, B } let obj: { x: string }; let member: E.A; let all: E;
+                let literal: 'x'; let num: number; let nil: null; let missing: undefined;";
+    for strict in [false, true] {
+        let options = CompilerOptions {
+            strict: Some(strict),
+            ..Default::default()
+        };
+        with_program_state(&[("a.ts", text)], &options, |state| {
+            let obj = resolve(state, "obj");
+            state.line_profile = LineProfiler::with_readers(true, false);
+            for name in ["member", "all", "literal", "num", "nil", "missing"] {
+                let target = resolve(state, name);
+                for relation in [
+                    RelationKind::Assignable,
+                    RelationKind::Comparable,
+                    RelationKind::Subtype,
+                    RelationKind::StrictSubtype,
+                ] {
+                    let full = state.check_type_related_to(obj, target, relation).unwrap();
+                    let before = state.profile_ops[OP_RELATIONS];
+                    let probe = state.is_type_related_to(obj, target, relation).unwrap();
+                    assert_eq!(probe, full, "{name}, {relation:?}, strict={strict}");
+                    // Successful simple comparisons never reach isRelatedTo.
+                    assert_eq!(state.profile_ops[OP_RELATIONS] - before, u64::from(!probe));
+                }
+            }
+        });
+    }
 }
 
 #[test]
@@ -854,6 +933,70 @@ fn recursion_identity_distinguishes_written_references_from_instantiations() {
                     );
                 }
             }
+        },
+    );
+}
+
+#[test]
+fn only_a_fresh_budget_overflow_creates_a_relation_error() {
+    use super::{IntersectionState, RelationComparisonResult, Ternary};
+    with_program_state(
+        &[(
+            "a.ts",
+            "let a: { value: number }; let b: { value: string };",
+        )],
+        &CompilerOptions::default(),
+        |state| {
+            let a = resolve(state, "a");
+            let b = resolve(state, "b");
+            let kind = RelationKind::Assignable;
+            let key = state
+                .canonical_relation_key(a, b, IntersectionState::NONE, kind, false)
+                .unwrap();
+            let mut first = RelationChecker::new(state, kind, 0);
+            let compare = |checker: &mut RelationChecker| {
+                checker
+                    .recursive_type_related_to(
+                        a,
+                        b,
+                        false,
+                        IntersectionState::NONE,
+                        RecursionFlags::BOTH,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(compare(&mut first), Ternary::FALSE);
+            assert!(first.work.overflow);
+            let error = first.overflow_error_output(a, b).unwrap().unwrap();
+            first.recycle();
+            state.report_relation_overflow(error);
+            assert!(state
+                .relations
+                .cache(kind)
+                .get_canonical(&key)
+                .unwrap()
+                .intersects(RelationComparisonResult::COMPLEXITY_OVERFLOW));
+            assert_eq!(
+                state
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code() == 2859)
+                    .count(),
+                1
+            );
+            let mut replay = RelationChecker::new(state, kind, 0);
+            assert_eq!(compare(&mut replay), Ternary::FALSE);
+            assert!(!replay.work.overflow);
+            assert!(replay.overflow_error_output(a, b).unwrap().is_none());
+            replay.recycle();
+            assert_eq!(
+                state
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code() == 2859)
+                    .count(),
+                1
+            );
         },
     );
 }

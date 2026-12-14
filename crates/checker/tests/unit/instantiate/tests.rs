@@ -72,6 +72,10 @@ fn every_mapper_round_trips_through_its_arena_record() {
     for mapper in mappers {
         let id = store.alloc(&arena, mapper, 0);
         let stored = store.get(id);
+        assert_eq!(
+            MapperStore::is_direct(id),
+            matches!(mapper, TypeMapper::Simple { .. } | TypeMapper::Array { .. })
+        );
         assert_eq!(format!("{stored:?}"), format!("{mapper:?}"));
         if let TypeMapper::Deferred(
             DeferredMapperTargets::InferenceFixing(stored)
@@ -1243,6 +1247,112 @@ fn instantiation_expression_copies_keep_the_originating_type_query() {
 }
 
 #[test]
+fn reference_and_conditional_mapper_sources_outlive_slot_collisions() {
+    use super::TypeMapper;
+    with_program_state(&[("a.ts", "")], &CompilerOptions::default(), |state| {
+        let s = state.tables.intrinsics.string;
+        let n = state.tables.intrinsics.number;
+        let b = state.tables.intrinsics.boolean;
+        let source_list = |mapper| match mapper {
+            TypeMapper::Array { sources, .. } => sources.types(),
+            _ => panic!("array mapper expected"),
+        };
+        let args = state.tables.intern_type_list(&[n]);
+        let params = state.tables.intern_type_list(&[s]);
+        let first = state
+            .create_reference_member_mapper(params, b, args, s)
+            .0
+            .unwrap();
+        let second = state
+            .create_reference_member_mapper(params, b, args, n)
+            .0
+            .unwrap();
+        assert_ne!(first, second);
+        let original = source_list(state.mapper(first));
+        assert!(std::ptr::eq(original, source_list(state.mapper(second))));
+        let other = state
+            .create_reference_member_mapper(args, b, params, n)
+            .0
+            .unwrap();
+        assert_eq!(source_list(state.mapper(other)), &[n, b]);
+        assert_eq!(original, &[s, b]);
+
+        let mut initial = None;
+        let arguments = state.tables.intern_type_list(&[b, s]);
+        for i in 0..=state.mappers.conditional_sources.len() {
+            let sources = if i == 0 { [s, n] } else { [n, s] };
+            let root = state
+                .tables
+                .create_conditional_root(tsc_types::ConditionalRootData {
+                    node: 0,
+                    check_type: s,
+                    extends_type: n,
+                    is_distributive: false,
+                    infer_type_parameters: Box::default(),
+                    outer_type_parameters: Some(Box::new(sources)),
+                    alias_symbol: None,
+                    alias_type_arguments: None,
+                });
+            let first = state.create_conditional_mapper(root, &[n, b], None);
+            let second = state.create_conditional_mapper(root, &[b, s], Some(arguments));
+            assert_ne!(first, second);
+            let list = source_list(state.mapper(first));
+            assert_eq!(list, sources);
+            assert!(std::ptr::eq(list, source_list(state.mapper(second))));
+            initial.get_or_insert(first);
+        }
+        assert_eq!(source_list(state.mapper(initial.unwrap())), &[s, n]);
+    });
+}
+
+#[test]
+fn instantiation_mappers_share_lists_but_keep_distinct_identities() {
+    use super::TypeMapper;
+    with_program_state(&[("a.ts", "")], &CompilerOptions::default(), |state| {
+        let string = state.tables.intrinsics.string;
+        let number = state.tables.intrinsics.number;
+        let boolean = state.tables.intrinsics.boolean;
+        for (parameters, arguments) in [
+            (&[][..], &[][..]),
+            (&[string][..], &[number][..]),
+            (&[string, string][..], &[number, boolean][..]),
+            (
+                &[string, boolean, number][..],
+                &[number, string, boolean][..],
+            ),
+        ] {
+            let params = state.tables.intern_type_list(parameters);
+            let miss = state
+                .tables
+                .lookup_instantiation(string, arguments, None, None, false)
+                .unwrap_err();
+            let args = miss.arguments();
+            assert_eq!(state.tables.list(args), arguments);
+            let first = state.create_type_mapper_from_lists(params, args);
+            let second = state.create_type_mapper_from_lists(params, args);
+            assert_ne!(first, second);
+            match state.mapper(first) {
+                TypeMapper::Simple { source, target } => {
+                    assert_eq!(parameters, [source]);
+                    assert_eq!(arguments, [target]);
+                }
+                TypeMapper::Array {
+                    sources,
+                    targets: Some(targets),
+                } => {
+                    assert_ne!(parameters.len(), 1);
+                    assert!(std::ptr::eq(sources.types(), state.tables.list(params)));
+                    assert!(std::ptr::eq(targets.types(), state.tables.list(args)));
+                }
+                _ => panic!("a simple or array mapper was expected"),
+            }
+            let expected = if arguments.is_empty() { string } else { number };
+            assert_eq!(state.get_mapped_type(string, second).unwrap(), expected);
+        }
+    });
+}
+
+#[test]
 fn leaf_mappers_count_once_and_keep_the_first_matching_source() {
     with_program_state(&[("a.ts", "")], &CompilerOptions::default(), |state| {
         let string = state.tables.intrinsics.string;
@@ -1328,6 +1438,60 @@ fn mapper_cache_depths_keep_storage_and_clear_only_discarded_answers() {
     });
 }
 
+#[test]
+fn reference_member_mapper_matches_the_parameter_range_and_trailing_this_argument() {
+    use super::TypeMapper;
+    with_program_state(&[("a.ts", "")], &CompilerOptions::default(), |state| {
+        let t = state.tables.intrinsics.string;
+        let u = state.tables.intrinsics.number;
+        let this = state.tables.intrinsics.boolean;
+        let reference = state.tables.intrinsics.any;
+        for params in [&[][..], &[t], &[t, u]] {
+            let param_list = state.tables.intern_type_list(params);
+            let mut expected_sources = params.to_vec();
+            expected_sources.push(this);
+            for args in [
+                &[][..],
+                &[t],
+                &[this],
+                &[t, this],
+                &[t, u],
+                &[u, this],
+                &[t, u, this],
+                &[t, this, u],
+                &[u, t, u, this],
+            ] {
+                let arg_list = state.tables.intern_type_list(args);
+                let mut expected_targets = args.to_vec();
+                if expected_targets.len() != expected_sources.len() {
+                    expected_targets.push(reference);
+                }
+                let (mapper, this_argument) =
+                    state.create_reference_member_mapper(param_list, this, arg_list, reference);
+                assert_eq!(expected_targets.last(), Some(&this_argument));
+                if expected_targets.starts_with(&expected_sources) {
+                    assert_eq!(mapper, None);
+                    continue;
+                }
+                match state.mapper(mapper.unwrap()) {
+                    TypeMapper::Simple { source, target } => {
+                        assert_eq!(expected_sources, [source]);
+                        assert_eq!(expected_targets[0], target);
+                    }
+                    TypeMapper::Array {
+                        sources,
+                        targets: Some(targets),
+                    } => {
+                        assert_eq!(sources.types(), expected_sources);
+                        assert_eq!(targets.types(), expected_targets);
+                    }
+                    _ => panic!("expected a reference mapper"),
+                }
+            }
+        }
+    });
+}
+
 /// A scope's first eight plain answers lie inline and the ninth goes to
 /// the map; asked in any order, with keys stored again under another
 /// answer, the scope answers as one map does, and forgets all at its pop.
@@ -1345,7 +1509,8 @@ fn a_mapper_scope_keeps_its_first_answers_inline_and_answers_as_a_map() {
             alias_arguments: None,
         };
         state.push_active_mapper(state.permissive_mapper);
-        for distinct in [3u32, 8, 9, 24] {
+        // The last case includes different keys with the same low bits.
+        for distinct in [3u32, 8, 9, 24, 65] {
             let mut model = std::collections::HashMap::new();
             let mut seed = 0x2545_f491u32;
             for step in 0..200u32 {
@@ -1502,6 +1667,11 @@ fn changed_instantiation_list_materializes_only_after_a_difference() {
             let mapper = state.make_unary_type_mapper(t, string);
             for (items, expected) in [
                 (vec![], None),
+                (vec![number], None),
+                (vec![t], Some(vec![string])),
+                (vec![t, number], Some(vec![string, number])),
+                (vec![number, t], Some(vec![number, string])),
+                (vec![t, t], Some(vec![string, string])),
                 (vec![number, number], None),
                 (vec![t, number, t], Some(vec![string, number, string])),
                 (vec![number, t, number], Some(vec![number, string, number])),
@@ -1520,7 +1690,7 @@ fn changed_instantiation_list_materializes_only_after_a_difference() {
                     state.total_instantiation_count - count,
                     items.iter().filter(|&&item| item == t).count() as u64
                 );
-                if expected.is_none() {
+                if expected.is_none() || items.len() <= 2 {
                     assert_eq!(state.instantiation_type_lists.len(), depth);
                 }
                 assert!(state.instantiation_type_lists.iter().all(Vec::is_empty));
@@ -1632,6 +1802,55 @@ fn known_alias_arguments_preserve_absent_and_empty_cache_entries() {
 }
 
 #[test]
+fn parameter_instantiation_preserves_mappings_counts_and_active_scope() {
+    with_program_state(
+        &[("a.ts", "function f<T, U>() { var v: T; }")],
+        &CompilerOptions::default(),
+        |state| {
+            let t = declared_type_parameter(state, "T");
+            let u = declared_type_parameter(state, "U");
+            let distributed = state.get_distributed_type_from_type_parameter(t);
+            let string = state.tables.intrinsics.string;
+            let number = state.tables.intrinsics.number;
+            let unary = state.make_unary_type_mapper(t, string);
+            let array = state.create_type_mapper(&[u, t, t], Some(&[number, string, number]));
+            let eraser = state.create_type_eraser(&[t, u]);
+            for (mapper, input, expected) in [
+                (unary, t, string),
+                (unary, u, u),
+                (array, distributed, string),
+                (array, u, number),
+                (eraser, t, state.tables.intrinsics.any),
+            ] {
+                let before = state.total_instantiation_count;
+                let count = state.instantiation_count;
+                let ops = state.profile_ops[crate::line_profile::OP_MAPPED];
+                for _ in 0..2 {
+                    assert_eq!(
+                        state.instantiate_type(input, Some(mapper)).unwrap(),
+                        expected
+                    );
+                }
+                assert!(state.active_type_mappers.is_empty());
+                state.push_active_mapper(mapper);
+                for _ in 0..2 {
+                    assert_eq!(
+                        state.instantiate_type(input, Some(mapper)).unwrap(),
+                        expected
+                    );
+                }
+                assert_eq!(state.active_type_mappers_caches[0].len(), 1);
+                state.pop_active_mapper();
+                assert!(state.instantiation_stack.is_empty());
+                assert_eq!(state.total_instantiation_count - before, 3);
+                assert_eq!(state.instantiation_count - count, 3);
+                assert_eq!(state.profile_ops[crate::line_profile::OP_MAPPED] - ops, 3);
+            }
+        },
+    );
+}
+
+#[test]
 fn depth_limit_precedes_an_active_mapper_hit() {
     with_program_state(
         &[("a.ts", "function f<T>() { var v: T; }")],
@@ -1681,6 +1900,8 @@ fn instantiated_transient_keeps_original_flags_name_and_declarations_after_rollb
             assert_eq!(original.index(), copy.index() + 1);
             state.binder.set_declarations_from(original, &[node]);
             state.binder.symbol_mut(original).value_declaration = Some(node);
+            state.binder.symbol_mut(original).parent = Some(persistent);
+            state.binder.symbol_mut(original).extras_mut().export_symbol = Some(persistent);
             let flags = CheckFlags::READONLY | CheckFlags::OPTIONAL_PARAMETER;
             let name_type = state.tables.intrinsics.string;
             state.links.set_symbol_check_flags(0, original, flags);
@@ -1716,6 +1937,12 @@ fn instantiated_transient_keeps_original_flags_name_and_declarations_after_rollb
                 );
                 assert_eq!(state.binder.symbol(result).declarations(), &[node]);
                 assert_eq!(state.binder.symbol(result).value_declaration, Some(node));
+                assert_eq!(state.binder.symbol(result).parent, Some(persistent));
+                assert_eq!(state.binder.symbol(result).export_symbol(), None);
+                assert_eq!(
+                    state.binder.symbol(original).export_symbol(),
+                    Some(persistent)
+                );
                 assert_eq!(result.index(), previous.index() + 1);
                 previous = result;
             }

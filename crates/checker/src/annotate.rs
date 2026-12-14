@@ -205,6 +205,36 @@ impl<'a> IntoIterator for &NodeIds<'a> {
     }
 }
 
+// Each parent is classified only once, including the boundary test
+// that would otherwise retest the same kind on the next iteration.
+#[derive(Clone, Copy)]
+enum AnnotationStep {
+    Continue,
+    Boundary,
+    Parameter,
+    Conditional,
+    Mapped,
+}
+
+const ANNOTATION_STEPS: [AnnotationStep; SyntaxKind::Count as usize + 1] = {
+    let mut steps = [AnnotationStep::Continue; SyntaxKind::Count as usize + 1];
+    let mut i = 0;
+    while i < steps.len() {
+        if let Some(kind) = SyntaxKind::from_u16(i as u16) {
+            steps[i] = match kind {
+                SyntaxKind::JSDoc => AnnotationStep::Boundary,
+                SyntaxKind::Parameter => AnnotationStep::Parameter,
+                SyntaxKind::ConditionalType => AnnotationStep::Conditional,
+                SyntaxKind::MappedType => AnnotationStep::Mapped,
+                _ if CheckerState::is_statement_kind(kind) => AnnotationStep::Boundary,
+                _ => AnnotationStep::Continue,
+            };
+        }
+        i += 1;
+    }
+    steps
+};
+
 impl<'a> CheckerState<'a> {
     // ---- node helpers ----
 
@@ -317,80 +347,48 @@ impl<'a> CheckerState<'a> {
         let origin = node;
         let mut has_flow_context = false;
         let mut node = node;
-        while !Self::is_statement_kind(self.kind_of(node))
-            && self.kind_of(node) != SyntaxKind::JSDoc
-        {
+        let mut step = ANNOTATION_STEPS[self.kind_of(node) as usize];
+        while !matches!(step, AnnotationStep::Boundary) {
             let Some(parent) = self.parent_of(node) else {
                 break;
             };
-            let parent_kind = self.kind_of(parent);
-            if parent_kind == SyntaxKind::Parameter {
-                covariant = !covariant;
-            }
-            if !matches!(
-                parent_kind,
-                SyntaxKind::ConditionalType | SyntaxKind::MappedType
-            ) {
-                node = parent;
-                continue;
-            }
-            has_flow_context = true;
-            if (covariant
-                || self
-                    .tables
-                    .flags_of(ty)
-                    .intersects(TypeFlags::TYPE_VARIABLE))
-                && parent_kind == SyntaxKind::ConditionalType
-            {
-                let Some(data) = self.record_of(parent).as_conditional_type() else {
-                    unreachable!("kind/data agree");
-                };
-                let (check_type, extends_type, true_type) =
-                    (data.check_type, data.extends_type, data.true_type);
-                if true_type == Some(node) {
-                    if let (Some(check_type), Some(extends_type)) = (check_type, extends_type) {
-                        if let Some(constraint) =
-                            self.get_implied_constraint(ty, check_type, extends_type)?
+            step = ANNOTATION_STEPS[self.kind_of(parent) as usize];
+            match step {
+                AnnotationStep::Continue | AnnotationStep::Boundary => {}
+                AnnotationStep::Parameter => covariant = !covariant,
+                AnnotationStep::Conditional => {
+                    let Some(data) = self.record_of(parent).as_conditional_type() else {
+                        unreachable!("kind/data agree");
+                    };
+                    if data.true_type == Some(node) {
+                        // A different type or variance can still narrow on a later call.
+                        has_flow_context = true;
+                        if covariant
+                            || self
+                                .tables
+                                .flags_of(ty)
+                                .intersects(TypeFlags::TYPE_VARIABLE)
                         {
-                            constraints.push(constraint);
+                            if let (Some(check), Some(extends)) =
+                                (data.check_type, data.extends_type)
+                            {
+                                if let Some(constraint) =
+                                    self.get_implied_constraint(ty, check, extends)?
+                                {
+                                    constraints.push(constraint);
+                                }
+                            }
                         }
                     }
                 }
-            } else if self
-                .tables
-                .flags_of(ty)
-                .intersects(TypeFlags::TYPE_PARAMETER)
-                && parent_kind == SyntaxKind::MappedType
-            {
-                let Some(data) = self.record_of(parent).as_mapped_type() else {
-                    unreachable!("kind/data agree");
-                };
-                if data.name_type.is_none() && data.r#type == Some(node) {
-                    let mapped = self.get_type_from_type_node(parent)?;
-                    if self.get_type_parameter_from_mapped_type(mapped)? == ty {
-                        if let Some(type_parameter) = self.get_homomorphic_type_variable(mapped)? {
-                            if let Some(constraint) =
-                                self.get_constraint_of_type_parameter(type_parameter)?
-                            {
-                                let mut members = self.union_members_or_self(constraint);
-                                let mut every_array_or_tuple = true;
-                                while let Some(member) = members.next(&self.tables) {
-                                    if !self.tables.is_tuple_type(member)
-                                        && !self.is_array_type(member)?
-                                    {
-                                        every_array_or_tuple = false;
-                                        break;
-                                    }
-                                }
-                                if every_array_or_tuple {
-                                    let number = self.tables.intrinsics.number;
-                                    let numeric_string = self.tables.intrinsics.numeric_string;
-                                    constraints.push(self.get_union_type_ex(
-                                        &[number, numeric_string],
-                                        UnionReduction::Literal,
-                                    )?);
-                                }
-                            }
+                AnnotationStep::Mapped => {
+                    let Some(data) = self.record_of(parent).as_mapped_type() else {
+                        unreachable!("kind/data agree");
+                    };
+                    if data.name_type.is_none() && data.r#type == Some(node) {
+                        has_flow_context = true;
+                        if let Some(constraint) = self.mapped_key_constraint(parent, ty)? {
+                            constraints.push(constraint);
                         }
                     }
                 }
@@ -408,6 +406,37 @@ impl<'a> CheckerState<'a> {
             let constraint = self.get_intersection_type(&constraints, IntersectionFlags::NONE)?;
             Ok(self.tables.get_substitution_type(ty, constraint))
         }
+    }
+
+    /// The key of a homomorphic mapping over arrays and tuples is numeric.
+    fn mapped_key_constraint(&mut self, parent: NodeId, ty: TypeId) -> CheckResult<Option<TypeId>> {
+        if !self
+            .tables
+            .flags_of(ty)
+            .intersects(TypeFlags::TYPE_PARAMETER)
+        {
+            return Ok(None);
+        }
+        let mapped = self.get_type_from_type_node(parent)?;
+        if self.get_type_parameter_from_mapped_type(mapped)? != ty {
+            return Ok(None);
+        }
+        let Some(parameter) = self.get_homomorphic_type_variable(mapped)? else {
+            return Ok(None);
+        };
+        let Some(constraint) = self.get_constraint_of_type_parameter(parameter)? else {
+            return Ok(None);
+        };
+        let mut members = self.union_members_or_self(constraint);
+        while let Some(member) = members.next(&self.tables) {
+            if !self.tables.is_tuple_type(member) && !self.is_array_type(member)? {
+                return Ok(None);
+            }
+        }
+        let number = self.tables.intrinsics.number;
+        let numeric_string = self.tables.intrinsics.numeric_string;
+        self.get_union_type_ex(&[number, numeric_string], UnionReduction::Literal)
+            .map(Some)
     }
 
     /// tsc-port: getImpliedConstraint @6.0.3
@@ -457,8 +486,9 @@ impl<'a> CheckerState<'a> {
     /// tsc isStatement (12473-12476): the statement kind range plus
     /// the declaration-statement kinds and blocks — the
     /// getConditionalFlowTypeOfType walk boundary.
-    fn is_statement_kind(kind: SyntaxKind) -> bool {
-        (kind >= SyntaxKind::FirstStatement && kind <= SyntaxKind::LastStatement)
+    const fn is_statement_kind(kind: SyntaxKind) -> bool {
+        (kind as u16 >= SyntaxKind::FirstStatement as u16
+            && kind as u16 <= SyntaxKind::LastStatement as u16)
             || matches!(
                 kind,
                 SyntaxKind::FunctionDeclaration
@@ -4528,7 +4558,7 @@ impl<'a> CheckerState<'a> {
     /// tsc-span: _tsc.js:57842-57844
     fn resolve_class_or_interface_members(&mut self, ty: TypeId) -> CheckResult<MembersId> {
         let source = self.resolve_declared_members(ty)?;
-        self.resolve_object_type_members(ty, ty, source, &[], &[])
+        self.resolve_object_type_members(ty, ty, source, None, None)
     }
 
     /// tsc-port: resolveTypeReferenceMembers @6.0.3
@@ -4542,34 +4572,31 @@ impl<'a> CheckerState<'a> {
         }
         let target = self.tables.reference_target(ty);
         let source = self.resolve_declared_members(target)?;
-        let (parameter_list, this_type) = match self.tables.type_of(target).data {
+        let (parameters, this_type) = self
+            .reference_member_parameters(target)
+            .expect("reference targets are generic or tuple targets");
+        let arguments = self.get_type_argument_list(ty)?;
+        let (mapper, this_argument) =
+            self.create_reference_member_mapper(parameters, this_type, arguments, ty);
+        self.resolve_object_type_members(ty, target, source, mapper, Some(this_argument))
+    }
+
+    fn reference_member_parameters(
+        &self,
+        target: TypeId,
+    ) -> Option<(tsc_types::TypeListId, TypeId)> {
+        match self.tables.type_of(target).data {
             TypeData::GenericType {
                 type_parameters,
                 this_type,
                 ..
-            } => (type_parameters, this_type),
+            } => Some((type_parameters, this_type)),
             TypeData::TupleTarget(data) => {
                 let tuple = self.tables.tuple_target(data);
-                (tuple.type_parameters, tuple.this_type)
+                Some((tuple.type_parameters, tuple.this_type))
             }
-            _ => unreachable!("reference targets are generic or tuple targets"),
-        };
-        self.with_instantiation_type_list(|state, parameters| {
-            let declared = state.tables.list(parameter_list);
-            parameters.reserve(declared.len() + 1);
-            parameters.extend_from_slice(declared);
-            parameters.push(this_type);
-            state.with_instantiation_type_list(|state, arguments| {
-                let resolved = state.get_type_arguments(ty)?;
-                let needs_this = resolved.len() != parameters.len();
-                arguments.reserve(resolved.len() + usize::from(needs_this));
-                arguments.extend_from_slice(resolved);
-                if needs_this {
-                    arguments.push(ty);
-                }
-                state.resolve_object_type_members(ty, target, source, parameters, arguments)
-            })
-        })
+            _ => None,
+        }
     }
 
     /// Resolve signatures and index information without requiring every
@@ -4682,35 +4709,15 @@ impl<'a> CheckerState<'a> {
         self.links.begin_type_lazy_members(ty);
         let prepared = (|| -> CheckResult<Option<DeferredReferenceMembers>> {
             let source = self.resolve_declared_members(target)?;
-            let (parameters, this_type) = match self.tables.type_of(target).data {
-                TypeData::GenericType {
-                    type_parameters,
-                    this_type,
-                    ..
-                } => (self.tables.list(type_parameters), this_type),
-                TypeData::TupleTarget(data) => {
-                    let data = self.tables.tuple_target(data);
-                    (self.tables.list(data.type_parameters), data.this_type)
-                }
-                _ => return Ok(None),
-            };
-            let mut all_parameters = Vec::with_capacity(parameters.len() + 1);
-            all_parameters.extend_from_slice(parameters);
-            all_parameters.push(this_type);
-            let parameters = all_parameters;
-            let resolved_arguments = self.get_type_arguments(ty)?;
-            let mut arguments = Vec::with_capacity(
-                resolved_arguments.len()
-                    + usize::from(resolved_arguments.len() != parameters.len()),
-            );
-            arguments.extend_from_slice(resolved_arguments);
-            if arguments.len() != parameters.len() {
-                arguments.push(ty);
-            }
-            if arguments.len() >= parameters.len() && arguments[..parameters.len()] == parameters {
+            let Some((parameters, this_type)) = self.reference_member_parameters(target) else {
                 return Ok(None);
-            }
-            let mapper = self.create_type_mapper(&parameters, Some(&arguments));
+            };
+            let arguments = self.get_type_argument_list(ty)?;
+            let (Some(mapper), this_argument) =
+                self.create_reference_member_mapper(parameters, this_type, arguments, ty)
+            else {
+                return Ok(None);
+            };
             let properties = self.members_of(source).properties.clone();
             // Freeze the identity decision at the original eager boundary:
             // warming a declaration's type later must not change whether
@@ -4725,13 +4732,8 @@ impl<'a> CheckerState<'a> {
             let base_types = self.get_base_type_list(target)?;
             let mut bases = Vec::with_capacity(base_types.len());
             for base in base_types {
-                let base = match arguments.last().copied() {
-                    Some(this_argument) => {
-                        let base = self.instantiate_type(base, Some(mapper))?;
-                        self.get_type_with_this_argument(base, Some(this_argument), false)?
-                    }
-                    None => base,
-                };
+                let base = self.instantiate_type(base, Some(mapper))?;
+                let base = self.get_type_with_this_argument(base, Some(this_argument), false)?;
                 let reduced = self.get_reduced_apparent_type(base)?;
                 if !self
                     .tables
@@ -4813,7 +4815,7 @@ impl<'a> CheckerState<'a> {
 
     fn realize_deferred_declared_member(
         &mut self,
-        index: u32,
+        publish_to: Option<u32>,
         member: DeferredDeclaredMember,
     ) -> SymbolId {
         let symbol = match member {
@@ -4827,11 +4829,13 @@ impl<'a> CheckerState<'a> {
                 mapper: Some(mapper),
             } => self.new_instantiated_symbol(declared, mapper),
         };
-        self.deferred_reference_members
-            .get_mut(index)
-            .instantiated
-            .get_or_insert_with(Box::default)
-            .insert(&self.binder, symbol);
+        if let Some(index) = publish_to {
+            self.deferred_reference_members
+                .get_mut(index)
+                .instantiated
+                .get_or_insert_with(Box::default)
+                .insert(&self.binder, symbol);
+        }
         symbol
     }
 
@@ -4860,6 +4864,7 @@ impl<'a> CheckerState<'a> {
 
     /// Outer None means the type requires normal member resolution. Inner
     /// None is a completed lookup whose name was absent.
+    #[inline(always)]
     pub(crate) fn deferred_reference_property(
         &mut self,
         ty: TypeId,
@@ -4882,7 +4887,7 @@ impl<'a> CheckerState<'a> {
             let index = self
                 .lazy_members_index(ty)
                 .expect("the table just read is ready");
-            self.realize_deferred_declared_member(index, member)
+            self.realize_deferred_declared_member(Some(index), member)
         });
         for base in bases {
             if result.is_some_and(|symbol| self.symbol_flags(symbol).intersects(SymbolFlags::VALUE))
@@ -5064,14 +5069,28 @@ impl<'a> CheckerState<'a> {
                 Some(shape) => MemberTable::following(shape, properties.len()),
                 None => MemberTable::with_capacity(properties.len()),
             };
+            // Instantiation copies the declaration's name and links without
+            // re-entering the checker. Unless a merge keyed an alias apart,
+            // the declared names are distinct. Read any earlier lazy answers
+            // but build the table only once, in declaration order.
+            let no_bases = bases.is_empty();
+            let publish_to = self.binder.members_keyed_apart().then_some(index);
+            let mut may_reenter = !no_bases;
             for &declared in &properties {
                 let ready = self.deferred_reference_members.get(index);
                 let key = HashedName::new(self.binder.symbol(declared).escaped_name);
                 let member = ready.declared_member(&self.binder, declared, key);
-                let symbol = self.realize_deferred_declared_member(index, member);
-                members.insert(&self.binder, symbol);
+                let symbol = self.realize_deferred_declared_member(publish_to, member);
+                may_reenter |= self.symbol_flags(symbol).intersects(SymbolFlags::ALIAS);
+                let previous = members.insert(&self.binder, symbol);
+                debug_assert!(previous.is_none() || publish_to.is_some());
             }
-            let no_bases = bases.is_empty();
+            // A base or an alias can query us before publication. Keep the
+            // same declared identities visible then, without inherited names.
+            if may_reenter && publish_to.is_none() && !members.is_empty() {
+                self.deferred_reference_members.get_mut(index).instantiated =
+                    Some(Box::new(members.clone()));
+            }
             for base in bases {
                 let properties = self.get_properties_of_type_full(base)?;
                 self.add_inherited_members(&mut members, &properties)?;
@@ -5308,39 +5327,18 @@ impl<'a> CheckerState<'a> {
         ty: TypeId,
         source_type: TypeId,
         source: MembersId,
-        type_parameters: &[TypeId],
-        type_arguments: &[TypeId],
+        mapper: Option<crate::instantiate::MapperId>,
+        this_argument: Option<TypeId>,
     ) -> CheckResult<MembersId> {
-        let mut mapper: Option<crate::instantiate::MapperId> = None;
         let mut followed: Option<crate::member_table::MemberShape> = None;
         let mut members: MemberTable;
         let mut call_signatures: Vec<SignatureId>;
         let mut construct_signatures: Vec<SignatureId>;
         let mut index_infos: Vec<IndexInfo>;
-        let range_equal = type_arguments[..type_parameters.len().min(type_arguments.len())]
-            == *type_parameters
-            && type_arguments.len() >= type_parameters.len();
         let source_symbol = self.tables.type_of(source_type).symbol;
         let snapshot;
         let mut live_table = None;
-        if range_equal {
-            members = match source_symbol {
-                Some(symbol) => {
-                    snapshot = self.get_members_of_symbol(symbol)?;
-                    live_table = Some(self.member_table_source(&snapshot));
-                    MemberTable::default()
-                }
-                None => {
-                    let declared = self.members_of(source).properties.clone();
-                    MemberTable::from_symbols(&self.binder, &declared)
-                }
-            };
-            call_signatures = self.members_of(source).call_signatures().to_vec();
-            construct_signatures = self.members_of(source).construct_signatures().to_vec();
-            index_infos = self.members_of(source).index_infos().to_vec();
-        } else {
-            let type_mapper = self.create_type_mapper(type_parameters, Some(type_arguments));
-            mapper = Some(type_mapper);
+        if let Some(type_mapper) = mapper {
             let declared_properties = self.members_of(source).properties.clone();
             followed = self.member_shapes.get(&source).cloned();
             members = self.create_instantiated_symbol_table(
@@ -5355,6 +5353,21 @@ impl<'a> CheckerState<'a> {
                 self.instantiate_signature_list(&declared_constructs, type_mapper)?;
             let declared_index_infos = self.members_of(source).index_infos().to_vec();
             index_infos = self.instantiate_index_info_list(&declared_index_infos, type_mapper)?;
+        } else {
+            members = match source_symbol {
+                Some(symbol) => {
+                    snapshot = self.get_members_of_symbol(symbol)?;
+                    live_table = Some(self.member_table_source(&snapshot));
+                    MemberTable::default()
+                }
+                None => {
+                    let declared = self.members_of(source).properties.clone();
+                    MemberTable::from_symbols(&self.binder, &declared)
+                }
+            };
+            call_signatures = self.members_of(source).call_signatures().to_vec();
+            construct_signatures = self.members_of(source).construct_signatures().to_vec();
+            index_infos = self.members_of(source).index_infos().to_vec();
         }
         let base_types = self.get_base_type_list(source_type)?;
         if !base_types.is_empty() {
@@ -5374,7 +5387,6 @@ impl<'a> CheckerState<'a> {
                 }
                 members = table;
             }
-            let this_argument = type_arguments.last().copied();
             for &base_type in &base_types {
                 let instantiated_base_type = match this_argument {
                     Some(this_argument) => {
@@ -7725,26 +7737,34 @@ impl<'a> CheckerState<'a> {
     /// after bind: the ones last found not to be one are kept
     /// (`not_static_private_front`, as the deprecation test keeps its
     /// symbols).
+    #[inline]
     pub(crate) fn is_static_private_identifier_property(&self, symbol: SymbolId) -> bool {
         let raw = symbol.index();
-        let persistent = raw & tsc_types::TRANSIENT_SYMBOL_BIT == 0;
-        let slot = &self.not_static_private_front[Self::not_deprecated_slot(raw)];
-        if persistent && slot.get() == raw + 1 {
+        if raw & tsc_types::TRANSIENT_SYMBOL_BIT != 0 {
+            return self.compute_is_static_private_identifier_property(symbol);
+        }
+        let slot = &self.not_static_private_front[Self::symbol_front_slot(raw)];
+        if slot.get() == symbol.position() {
             return false;
         }
         let answer = self.compute_is_static_private_identifier_property(symbol);
-        if persistent && !answer {
-            slot.set(raw + 1);
+        if !answer {
+            slot.set(symbol.position());
         }
         answer
     }
 
     /// [`Self::is_static_private_identifier_property`] read from the value
     /// declaration.
+    #[inline]
     pub(crate) fn compute_is_static_private_identifier_property(&self, symbol: SymbolId) -> bool {
-        let Some(declaration) = self.binder.symbol(symbol).value_declaration else {
-            return false;
-        };
+        self.binder
+            .symbol(symbol)
+            .value_declaration
+            .is_some_and(|declaration| self.is_static_private_declaration(declaration))
+    }
+
+    fn is_static_private_declaration(&self, declaration: NodeId) -> bool {
         let (modifiers, name) = match_record! { self.record_of(declaration), {
             as_property_declaration(data) => (data.modifiers, data.name),
             as_method_declaration(data) => (data.modifiers, data.name),
@@ -8385,24 +8405,6 @@ impl<'a> CheckerState<'a> {
         Ok(self.order_named_member_list(members, properties, container))
     }
 
-    pub(crate) fn order_named_member_list(
-        &self,
-        members: &crate::member_table::FrozenMembers,
-        properties: SymbolIds,
-        container: Option<SymbolId>,
-    ) -> SymbolIds {
-        if !self.stable_type_ordering || properties.len() < 2 {
-            return properties;
-        }
-        let mut sorted = properties.to_vec();
-        self.order_named_members_if_stable(&mut sorted, container);
-        if sorted == members.symbols() {
-            members.symbol_list()
-        } else {
-            sorted.into()
-        }
-    }
-
     // ---- index signatures ----
 
     /// tsc-port: getIndexInfosOfSymbol @6.0.3
@@ -8655,10 +8657,10 @@ impl<'a> CheckerState<'a> {
     /// modules and aliases keep their owning-stage escapes.
     /// Deferred union/intersection properties are forced before every other
     /// synthetic-property flavor, matching tsc's dispatch order.
-    /// A resolved `links.type` answers inline — every kind's getter returns
-    /// it first (tsc `links.type ??= ...`) — and the worker dispatches the
-    /// rest by kind.
-    #[inline]
+    /// A resolved `links.type` answers inline (tsc `links.type ??= ...`).
+    /// Only misses reach the worker. Its private arms can use that
+    /// result until the first call which could enter resolution again.
+    #[inline(always)]
     pub fn get_type_of_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
         perf::bump(PerfCounter::TypeOfSymbolQueries);
         match self.links.lookup_symbol_type(symbol) {
@@ -8704,12 +8706,13 @@ impl<'a> CheckerState<'a> {
             return self.get_type_of_instantiated_symbol(symbol);
         }
         if check_flags.intersects(CheckFlags::MAPPED) {
-            return self.get_type_of_mapped_symbol(symbol);
+            return self.resolve_mapped_symbol_type(symbol);
         }
         if check_flags.intersects(CheckFlags::REVERSE_MAPPED) {
             return self.get_type_of_reverse_mapped_symbol(symbol);
         }
-        let flags = self.symbol_flags(symbol);
+        let record = self.binder.symbol(symbol);
+        let flags = record.flags;
         // tsgo getTypeOfSymbol (TypeScript 7.1) asks the accessor arm before
         // the variable/property arm: a symbol merging a property with
         // accessors (duplicate class elements) types as its accessors.
@@ -8717,7 +8720,11 @@ impl<'a> CheckerState<'a> {
             return self.get_type_of_accessors(symbol);
         }
         if flags.intersects(SymbolFlags::VARIABLE | SymbolFlags::PROPERTY) {
-            return self.get_type_of_variable_or_parameter_or_property(symbol);
+            return self.get_type_of_variable_or_parameter_or_property(
+                symbol,
+                flags,
+                record.value_declaration,
+            );
         }
         if flags.intersects(
             SymbolFlags::FUNCTION
@@ -8775,13 +8782,12 @@ impl<'a> CheckerState<'a> {
     /// tsc-hash: bca6952ac584e603f918e452cf4d62b8961e15a864ea1d7c33db9b376e6cca13
     /// tsc-span: _tsc.js:68427-68433
     fn get_type_of_reverse_mapped_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            perf::bump(PerfCounter::TypeOfSymbolHits);
-            return Ok(cached);
-        }
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
         let cold = self.links.symbol_cold();
         let resolved = self
             .infer_reverse_mapped_type(
@@ -8812,18 +8818,16 @@ impl<'a> CheckerState<'a> {
     /// tsc-hash: 00fcbdb7ebbb16d38d4a3e87f4221eaba62ee68a83e3d1f842b1340d457bb476
     /// tsc-span: _tsc.js:56885-56888
     fn get_type_of_instantiated_symbol(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            perf::bump(PerfCounter::TypeOfSymbolHits);
-            return Ok(cached);
-        }
-        let target = self
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
+        let (target, mapper) = self
             .links
-            .read_symbol(symbol, |links| links.target)
-            .expect("Instantiated check flag implies links.target");
-        let mapper = self.links.read_symbol(symbol, |links| links.mapper);
+            .read_symbol(symbol, |links| (links.target, links.mapper));
+        let target = target.expect("Instantiated check flag implies links.target");
         let target_type = self.get_type_of_symbol(target)?;
         let instantiated = self.instantiate_type(target_type, mapper)?;
         // tsc `links.type || (links.type = ...)` assigns AFTER the RHS
@@ -8868,18 +8872,19 @@ impl<'a> CheckerState<'a> {
     fn get_type_of_variable_or_parameter_or_property(
         &mut self,
         symbol: SymbolId,
+        flags: SymbolFlags,
+        declaration: Option<NodeId>,
     ) -> CheckResult<TypeId> {
-        if let Some(cached) = self
+        debug_assert!(self
             .links
-            .read_symbol(symbol, |links| links.type_of_symbol.resolved())
-        {
-            perf::bump(PerfCounter::TypeOfSymbolHits);
-            return Ok(cached);
-        }
+            .symbol(symbol)
+            .type_of_symbol
+            .resolved()
+            .is_none());
         // 56643-56645: Prototype symbols (the class static `prototype`
         // export) type ahead of the valueDeclaration assert and the
         // resolution stack.
-        if self.symbol_flags(symbol).intersects(SymbolFlags::PROTOTYPE) {
+        if flags.intersects(SymbolFlags::PROTOTYPE) {
             let resolved = self.get_type_of_prototype_property(symbol)?;
             if let Some(already) = self
                 .links
@@ -8895,7 +8900,6 @@ impl<'a> CheckerState<'a> {
             );
             return Ok(resolved);
         }
-        let declaration = self.binder.symbol(symbol).value_declaration;
         if let Some(declaration) = declaration {
             if self.kind_of(declaration) == SyntaxKind::SourceFile
                 && self
@@ -10696,18 +10700,35 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getTypeOfParameter @6.0.3
     /// tsc-hash: 94d4e1585e05140cd7efeea51c3ce5d865e1405c5c3e290d5d6fec5cc3af1171
     /// tsc-span: _tsc.js:78111-78120
+    #[inline(always)]
     pub fn get_type_of_parameter(&mut self, symbol: SymbolId) -> CheckResult<TypeId> {
         let declared = self.get_type_of_symbol(symbol)?;
         if !self.tables.strict_null_checks {
             return Ok(declared);
         }
-        let declaration = self.binder.symbol(symbol).value_declaration;
-        let is_optional = declaration.is_some_and(|declaration| {
-            let record = self.record_of(declaration);
-            record.kind == SyntaxKind::Parameter
-                && (record.question_token_field().is_some() || record.initializer_field().is_some())
-        });
-        Ok(self.add_optionality(declared, /*is_property*/ false, is_optional))
+        let Some(declaration) = self.binder.symbol(symbol).value_declaration else {
+            return Ok(declared);
+        };
+        // Different instantiations often use the same declaration. Read
+        // the current symbol and its type each time. Only the syntax of
+        // the declaration is immutable, including across speculation.
+        let slot = declaration.position() as usize % self.required_parameters.len();
+        if self.required_parameters[slot] == Some(declaration) {
+            debug_assert!(!self.has_optional_parameter_syntax(declaration));
+            return Ok(declared);
+        }
+        if !self.has_optional_parameter_syntax(declaration) {
+            self.required_parameters[slot] = Some(declaration);
+            return Ok(declared);
+        }
+        Ok(self.add_optionality(declared, /*is_property*/ false, true))
+    }
+
+    #[inline]
+    fn has_optional_parameter_syntax(&self, declaration: NodeId) -> bool {
+        let record = self.record_of(declaration);
+        record.kind == SyntaxKind::Parameter
+            && (record.question_token_field().is_some() || record.initializer_field().is_some())
     }
 
     // ---- signatures ----

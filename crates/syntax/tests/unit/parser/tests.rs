@@ -10,7 +10,8 @@ fn nodes_of_kind(source: &crate::SourceFile, kind: SyntaxKind) -> Vec<NodeId> {
 #[test]
 fn source_name_ranges_keep_speculative_and_warm_identifier_payloads() {
     fn parse_names() -> Vec<(SyntaxKind, u32, u32, tsc_types::EscapedName)> {
-        let text = r"πname \u03c0name #privateπ __hidden πname";
+        let text =
+            r"πname \u03c0name #privateπ __hidden πname long_name_with_π long_name_with_\u03c0";
         let mut parser = Parser::new("a.ts".into(), text, LanguageVariant::Standard, false);
         parser.next_token();
         let accepted = parser.try_parse(|parser| {
@@ -44,7 +45,16 @@ fn source_name_ranges_keep_speculative_and_warm_identifier_payloads() {
     let spellings: Vec<_> = first.iter().map(|row| row.3.as_str().unwrap()).collect();
     assert_eq!(
         spellings,
-        ["πname", "πname", "πname", "#privateπ", "___hidden", "πname"]
+        [
+            "πname",
+            "πname",
+            "πname",
+            "#privateπ",
+            "___hidden",
+            "πname",
+            "long_name_with_π",
+            "long_name_with_π"
+        ]
     );
     assert_eq!(first[0], first[1]);
     assert_eq!(first[3].0, SyntaxKind::PrivateIdentifier);
@@ -4427,6 +4437,30 @@ fn missing_semicolon_reports_spelling_suggestions() {
         "{:?}",
         source.parse_diagnostics
     );
+}
+
+#[test]
+fn jsdoc_tag_search_observes_each_name_and_terminator() {
+    let tags = ["see", "link", "linkcode", "linkplain"];
+    for tag in tags {
+        for end in ["", " ", "\t", "\n", "\r", "}", "*"] {
+            let text = format!("/** @linkMore café @@@{tag}{end}");
+            assert!(comment_has_jsdoc_tag(&text, &tags), "{text:?}");
+        }
+    }
+    for text in [
+        "@",
+        "@link-more",
+        "@see!",
+        "@linkcodeX",
+        "@linkplain:",
+        "@link\u{a0}",
+        "@Link",
+    ] {
+        assert!(!comment_has_jsdoc_tag(text, &tags), "{text:?}");
+    }
+    assert!(!comment_has_deprecated_tag("@see @deprecatedName"));
+    assert!(comment_has_deprecated_tag("@see @deprecated*"));
 }
 
 #[test]
