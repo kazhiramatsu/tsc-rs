@@ -2544,6 +2544,19 @@ Zod は通常設定で tsrs との診断差がある。fast の Zod と、宣言
 再利用と再計算を混ぜた追加の検証では、既存の再利用条件でも新しい条件でも、内部で伝播する再帰の深さの見積もりに差が出た。
 実際の再帰が保存した深さを超えた例や、型・診断の不一致はなかった。
 
+**着地（PR [#1057](https://github.com/kazhiramatsu/tsc-rs/pull/1057)、merge `b153f3301`、hosted run 49249041757）と独立検証。**
+作業したセッションとは別のセッションが、マージの前に差分の全体を読み、clean な work tree から base（`23c2310e1`）と head（`e73be15bd`）を
+build し直して検査した。記録は `target/claude-tools/handover/arch-arena/fable52-1111/verify82/`。
+- 計測した binary `p108` の source は、この記録を除いて head と同一。上の表は生の記録（1,200 run と 432 run）から別の script で計算し直して一致した。
+  検証では時間の枠を取り直していない（base と head の binary は残してある）。
+- 変更した 7 crate の test 3,288 件、8 案件の出力（1 thread の `diffout.py` 8 / 8、1/1・4/4・既定の 40 セル）、counter 16 / 16、emit oracle、
+  fingerprint 161,676 行、4 checker の conformance（1 checker との差は既知の 4 構成）がすべて一致。
+- preset の Zod は main でも処理順で出力が変わる。60 回ずつ実行して 5 通り、どれも両方の binary が出した。
+- 新しい `unsafe` の 2 箇所（`HeaderOrBox`、`ThinArcSlice`）は head の bytes を Miri（strict provenance）で確認した。
+- 環境変数・flag・feature の追加はなく、`unsafe` は `store` と `arena` の中だけ。file I/O と process 共有の可変状態の追加もない。
+
+main の code は結果 82 を含む（`crates/` の tree `bc911236b`）。main の binary を測る時は build し直す。
+
 ## 構造変更の試作と評価（2026-11-07、採用なし）
 
 [下記の計画](#次のアルゴリズムデータ構造変更の計画2026-11-07) に沿って、call-scoped な object 構文共有と
