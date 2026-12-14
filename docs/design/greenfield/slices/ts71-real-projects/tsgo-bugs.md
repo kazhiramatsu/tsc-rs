@@ -302,3 +302,24 @@ tsgo（TypeScript 7.1、vendored commit aa814927）と比べていて、tsgo の
   decorator 付きの emit は panic せず、`tsc-rs: compiler failure: unsupported decorators syntax …` を stderr に出して exit 2
   （出力なし）。合わせる先の出力が tsgo に無いので、この形の transform は未実装のまま。どう扱うかは未決定。
 - 報告：未投稿（報告候補：(a) emit の panic、(b) class member の BigInt 名を診断なしで受け入れること自体が意図どおりか）。
+
+### 22. template literal 型の固定部分が単独の surrogate で終わると、surrogate pair で始まる文字列と一致しない
+
+- 見つけた日・場所：2026-12-13、[tsrs 比較の packet](../ts71-perf-tsrs/README.md) の結果 82 の作業で、template literal の一致を
+  確かめる入力（real project ではない）。2026-12-14 に検証のセッションが下の最小の入力で再現した。
+- 現象：`` `x\uD83D${string}!` `` に `"x😀!"`（UTF-16 では `x`、`D83D`、`DE00`、`!`）を代入すると、tsgo は TS2322 を報告する。
+  JavaScript 版の TypeScript 6.0.3 と 6.0.2 は受け入れる（文字列は `x\uD83D` で始まり `!` で終わるので、`${string}` に `\uDE00` が当たる）。
+  固定部分が pair の全体（`` `x😀${string}` ``）なら tsgo も受け入れる。
+- 根拠：pin の tsgo（aa814927）と npm の `typescript` 7.0.2（native）が同じ 2 件を出す。tsgo の該当 code は読んでいない
+  （Go の文字列が UTF-8 で、単独の surrogate をそのまま持てないことによる、というのは推測）。
+- 再現：
+  ```ts
+  type P = `x\uD83D${string}!`;
+  const a: P = "x😀!";
+  const b: P = "x😀!";
+  ```
+  `tsgo --ignoreConfig --noEmit --pretty false --strict --target esnext a.ts` は 2 行目と 3 行目に TS2322。
+  `node node_modules/typescript/lib/tsc.js`（6.0.3）は同じ引数で診断なし。
+- tsc-rs の扱い：tsgo に合わせていない。main は結果 82 の前も後も 6.0 と同じく受け入れる（文字列を UTF-16 の code unit で比べる）。
+  合わせるかどうかは未決定。
+- 報告：未投稿。
