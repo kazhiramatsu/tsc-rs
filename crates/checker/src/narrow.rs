@@ -22,6 +22,9 @@ use crate::state::{CheckResult, CheckerState, SignatureId};
 use tsc_binder::NameKey;
 use tsc_types::perf::{self, PerfCounter};
 
+pub(crate) const EFFECT_SLOTS: usize = 256;
+pub(crate) type RecentEffects = [Option<(NodeId, Option<SignatureId>)>; EFFECT_SLOTS];
+
 impl<'a> CheckerState<'a> {
     /// The receiver at the start of an optional chain and the left operand
     /// of a nullish operator are tested for presence.
@@ -1603,6 +1606,8 @@ impl<'a> CheckerState<'a> {
                                     } else {
                                         state.tables.intrinsics.never
                                     }
+                                } else if state.unequal_value_literals(t, c) {
+                                    state.tables.intrinsics.never
                                 } else if state.is_type_strict_subtype_of(t, c)? {
                                     t
                                 } else if state.is_type_strict_subtype_of(c, t)? {
@@ -2870,19 +2875,41 @@ impl<'a> CheckerState<'a> {
     /// 2534/2366-family FP once the dead-code gates are gone, and an
     /// Err also keeps both reachability caches unwritten (the memo
     /// outlives the walk; an unflagged undecided verdict must not).
+    #[inline]
     pub(crate) fn get_effects_signature(
         &mut self,
         node: NodeId,
     ) -> CheckResult<Option<SignatureId>> {
-        if self
-            .links
+        let index = node.position() as usize % EFFECT_SLOTS;
+        if let Some((key, signature)) = self.recent_effects[index] {
+            if key == node {
+                debug_assert_eq!(signature.is_none(), self.has_no_effects_signature(node));
+                debug_assert_eq!(signature, self.effects_signature_cache.get(&node).copied());
+                return Ok(signature);
+            }
+        }
+        let signature = if self.has_no_effects_signature(node) {
+            debug_assert!(!self.effects_signature_cache.contains_key(&node));
+            None
+        } else {
+            self.get_possible_effects_signature(node)?
+        };
+        self.recent_effects[index] = Some((node, signature));
+        Ok(signature)
+    }
+
+    #[inline]
+    fn has_no_effects_signature(&self, node: NodeId) -> bool {
+        self.links
             .node_fields(node)
             .check_flags()
             .intersects(tsc_types::NodeCheckFlags::NO_EFFECTS_SIGNATURE)
-        {
-            debug_assert!(!self.effects_signature_cache.contains_key(&node));
-            return Ok(None);
-        }
+    }
+
+    // Repeated negative probes on the flow and reachability walks have
+    // already returned from the node's check flags.
+    #[inline(never)]
+    fn get_possible_effects_signature(&mut self, node: NodeId) -> CheckResult<Option<SignatureId>> {
         if let Some(&cached) = self.effects_signature_cache.get(&node) {
             return Ok(Some(cached));
         }

@@ -307,6 +307,45 @@ const IDENTIFIER_PART: [bool; 256] = {
     table
 };
 
+/// Length of the ASCII part of an identifier after its first byte.
+/// Inspect eight bytes together. Non-ASCII and backslashes still stop the
+/// run at the exact byte where Unicode or escape handling must resume.
+#[inline]
+fn ascii_identifier_run(rest: &[u8]) -> usize {
+    const fn repeat(byte: u8) -> u64 {
+        u64::from_ne_bytes([byte; 8])
+    }
+
+    let (words, tail) = rest.as_chunks::<8>();
+    let mut scanned = 0;
+    for &word in words {
+        let bytes = u64::from_le_bytes(word);
+        // Strip bit 7 so the additions never carry between bytes. For
+        // [lo, hi], adding 128 - lo sets bit 7 at lo, adding 127 - hi
+        // sets it just above hi. Fold A-Z onto a-z before testing.
+        let ascii = bytes & repeat(127);
+        let lower = ascii | repeat(32);
+        let letters = (lower + repeat(128 - b'a')) & !(lower + repeat(127 - b'z'));
+        let digits = (ascii + repeat(128 - b'0')) & !(ascii + repeat(127 - b'9'));
+        // A nonzero XOR sets bit 7 after adding 127. Include the original
+        // high bits so no non-ASCII byte can pass as its low seven bits.
+        let not_dollar = (ascii ^ repeat(b'$')) + repeat(127);
+        let not_underscore = (ascii ^ repeat(b'_')) + repeat(127);
+        let stop = (bytes | (!(letters | digits) & not_dollar & not_underscore)) & repeat(128);
+        if stop != 0 {
+            return scanned + stop.trailing_zeros() as usize / 8;
+        }
+        scanned += word.len();
+    }
+    for &byte in tail {
+        if !IDENTIFIER_PART[byte as usize] {
+            break;
+        }
+        scanned += 1;
+    }
+    scanned
+}
+
 // Stop ASCII body loops only at bytes which require scanner work. The high
 // half stops at a scalar boundary and retains current_char's range semantics.
 const fn body_stops(special: &[u8]) -> [bool; 256] {
@@ -408,11 +447,18 @@ impl<'text> Scanner<'text> {
             let mut byte = bytes[self.pos];
             let mut class = BYTE_CLASS[byte as usize];
             if matches!(class, b' ' | b'\n') && self.skip_trivia {
-                // Track the run locally and leave the first other byte ready
-                // to dispatch, including comments and Unicode trivia.
-                let (len, line_break) = ascii_trivia_run(&bytes[self.pos..self.end]);
-                self.pos += len;
-                if line_break {
+                // The leading byte is already classified. Most runs end
+                // there, with a printable byte or Unicode immediately
+                // following. Only ASCII control bytes or another space
+                // can continue the run.
+                let rest = &bytes[self.pos + 1..self.end];
+                let (more, line_break) = if rest.first().is_some_and(|&b| b <= b' ') {
+                    ascii_trivia_run(rest)
+                } else {
+                    (0, false)
+                };
+                self.pos += 1 + more;
+                if class == b'\n' || line_break {
                     self.token_flags.insert(TokenFlags::PRECEDING_LINE_BREAK);
                 }
                 if self.pos == self.end {
@@ -1482,28 +1528,7 @@ impl<'text> Scanner<'text> {
     fn scan_identifier(&mut self) -> SyntaxKind {
         let start = self.pos;
         let rest = &self.text.as_bytes()[start + 1..self.end];
-        // A bounded batch lets the compiler unroll the byte-table tests:
-        // the common run pays no loop counter/bounds branch per byte.
-        let (batches, tail) = rest.as_chunks::<32>();
-        let mut scanned = 0;
-        'parts: {
-            for batch in batches {
-                for (i, &byte) in batch.iter().enumerate() {
-                    if !IDENTIFIER_PART[byte as usize] {
-                        scanned += i;
-                        break 'parts;
-                    }
-                }
-                scanned += batch.len();
-            }
-            for &byte in tail {
-                if !IDENTIFIER_PART[byte as usize] {
-                    break;
-                }
-                scanned += 1;
-            }
-        }
-        self.pos = start + 1 + scanned;
+        self.pos = start + 1 + ascii_identifier_run(rest);
         self.value_source(start, self.pos);
         if self
             .byte_at(self.pos)
@@ -1511,8 +1536,9 @@ impl<'text> Scanner<'text> {
         {
             return self.scan_identifier_with_unicode_or_escape();
         }
-        self.token = keywords::keyword_kind_bytes(&self.text.as_bytes()[start..self.pos])
-            .unwrap_or(SyntaxKind::Identifier);
+        self.token =
+            keywords::keyword_prefix(&self.text.as_bytes()[start..self.end], self.pos - start)
+                .unwrap_or(SyntaxKind::Identifier);
         self.token
     }
 

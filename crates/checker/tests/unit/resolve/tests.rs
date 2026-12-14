@@ -88,6 +88,44 @@ fn qualified_name_resolves_through_namespace_exports() {
 }
 
 #[test]
+fn a_block_shadows_only_its_local_uses_and_preserves_deferred_reads() {
+    // tsgo aa8149273 --strict --noEmit --target esnext.
+    let text = r#"const count = "outer";
+function g() {
+    {
+        const before: number = count;
+        const capture = () => count;
+        const count = 1;
+        const bad: string = capture();
+    }
+    const text: string = count;
+}
+"#;
+    let options = CompilerOptions {
+        strict: Some(true),
+        ..CompilerOptions::default()
+    };
+    with_program_state(&[("a.ts", text)], &options, |state| {
+        state.check_source_file(0);
+        let rows: Vec<_> = state
+            .diagnostics
+            .iter()
+            .filter(|d| d.file_name.is_some() && d.category() == DiagnosticCategory::Error)
+            .map(|d| (d.code(), d.start.unwrap(), d.length.unwrap()))
+            .collect();
+        let count = text.find("count;").unwrap() as u32;
+        assert_eq!(
+            rows,
+            [
+                (2448, count, 5),
+                (2454, count, 5),
+                (2322, text.find("bad").unwrap() as u32, 3)
+            ]
+        );
+    });
+}
+
+#[test]
 fn inner_scope_shadows_outer() {
     with_program_state(
         &[(
@@ -120,6 +158,29 @@ fn inner_scope_shadows_outer() {
             assert!(state
                 .find_ancestor_of_kind(declaration, SyntaxKind::FunctionDeclaration)
                 .is_some());
+        },
+    );
+}
+
+#[test]
+fn repeated_local_probes_still_filter_meaning_and_respect_shadowing() {
+    with_program_state(
+        &[("a.ts", "export const Item = 1; function f() { interface Item { x: number } var v: Item; return Item; }")],
+        &CompilerOptions::default(),
+        |state| {
+            let annotation = annotation_of_var(state, "v");
+            let mut resolve = |name: &str, meaning| {
+                state.resolve_name(Some(annotation), name, meaning, None, false, false).unwrap()
+            };
+            let interface = resolve("Item", SymbolFlags::TYPE).unwrap();
+            let value = resolve("Item", SymbolFlags::VALUE).unwrap();
+            assert_ne!(interface, value);
+            for _ in 0..2 {
+                assert_eq!(resolve("Item", SymbolFlags::VALUE), Some(value));
+                assert_eq!(resolve("Item", SymbolFlags::TYPE), Some(interface));
+                assert_eq!(resolve("Missing", SymbolFlags::VALUE), None);
+                assert_eq!(resolve("Missing", SymbolFlags::TYPE), None);
+            }
         },
     );
 }
@@ -195,10 +256,8 @@ fn class_type_parameter_resolves_in_members() {
 
 #[test]
 fn const_resolution_inside_const_assertion_returns_none() {
-    with_program_state(
-        &[("a.ts", "var v = 1 as const;\n")],
-        &CompilerOptions::default(),
-        |state| {
+    for text in ["var v = 1 as const;\n", "var v = <const>1;\n"] {
+        with_program_state(&[("a.ts", text)], &CompilerOptions::default(), |state| {
             let constant = tsc_types::EscapedName::internal("const");
             let symbol = state
                 .binder
@@ -212,8 +271,50 @@ fn const_resolution_inside_const_assertion_returns_none() {
                     Ok(expected)
                 );
             }
-        },
-    );
+        });
+    }
+}
+
+#[test]
+fn blocks_without_locals_walk_through_to_the_next_declaration() {
+    // tsgo aa8149273 --strict --noEmit --target esnext. The first read
+    // crosses a block with no locals. The last sees the outer binding.
+    let text = r#"const value = 1;
+function test(flag: boolean): 1 {
+    if (flag) {
+        if (flag) { return value; }
+        const value = 2;
+        return value;
+    }
+    return value;
+}
+"#;
+    let options = CompilerOptions {
+        strict: Some(true),
+        ..CompilerOptions::default()
+    };
+    with_program_state(&[("a.ts", text)], &options, |state| {
+        state.check_source_file(0);
+        let mut rows: Vec<_> = state
+            .diagnostics
+            .iter()
+            .filter(|d| d.file_name.is_some() && d.category() == DiagnosticCategory::Error)
+            .map(|d| (d.start.unwrap(), d.code()))
+            .collect();
+        rows.sort_unstable();
+        let mut returns = text.match_indices("return").map(|(i, _)| i as u32);
+        let first = returns.next().unwrap();
+        let second = returns.next().unwrap();
+        assert_eq!(
+            rows,
+            [
+                (first, 2322),
+                (first + 7, 2448),
+                (first + 7, 2454),
+                (second, 2322)
+            ]
+        );
+    });
 }
 
 #[test]
@@ -231,10 +332,10 @@ fn deferred_context_uses_the_type_query_and_the_published_function_syntax() {
             let asynchronous = contexts.next().unwrap();
             let deferred = contexts.next().unwrap();
             assert!(contexts.next().is_none());
-            assert!(state.get_is_deferred_context(query, None));
-            assert!(!state.get_is_deferred_context(sync, None));
-            assert!(state.get_is_deferred_context(asynchronous, None));
-            assert!(state.get_is_deferred_context(deferred, None));
+            assert!(state.get_is_deferred_context(query, state.kind_of(query), None));
+            assert!(!state.get_is_deferred_context(sync, state.kind_of(sync), None));
+            assert!(state.get_is_deferred_context(asynchronous, state.kind_of(asynchronous), None));
+            assert!(state.get_is_deferred_context(deferred, state.kind_of(deferred), None));
         },
     );
 }

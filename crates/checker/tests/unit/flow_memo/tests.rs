@@ -792,6 +792,7 @@ fn only_cache_independent_answers_survive_a_scoped_cache_reset() {
         let key = state.flow_memo_key(&mut q).unwrap();
         for (flow, flags) in [(FlowId::new(10), 0), (FlowId::new(20), FLAG_TYPE_CACHE)] {
             let memo = FrameMemo {
+                reused_entry: false,
                 key: key.clone(),
                 checkpoints: 0,
                 shadow: 0,
@@ -819,6 +820,49 @@ fn only_cache_independent_answers_survive_a_scoped_cache_reset() {
         assert!(!state.flow_memo_consult_ok(&q, dependent));
         state.restore_flow_type_cache(saved);
         assert!(state.flow_memo_consult_ok(&q, dependent));
+    });
+}
+
+#[test]
+fn a_replayed_entry_keeps_its_epoch_and_still_taints_its_caller() {
+    let text = "function f(p: string) { return p; }";
+    with_program_state(&[("a.ts", text)], &CompilerOptions::default(), |state| {
+        let reference = *identifiers(state, "p").last().unwrap();
+        state.get_resolved_symbol(reference).unwrap();
+        let flow = state.flow_node_of(reference).unwrap();
+        let mut q = query(state, reference);
+        let key = state.flow_memo_key(&mut q).unwrap();
+        q.memo_key = Some(key.clone());
+        // A memo slot can also be filled as the final node of a longer
+        // walk. Its conservative height makes a fresh store possible.
+        let hit = MemoHit {
+            ty: state.tables.intrinsics.string,
+            height: 1,
+            epoch: 0,
+            flags: FLAG_TYPE_CACHE | FLAG_COUNT_RESET,
+        };
+        state.flow_memo.store(&q, flow, &key, hit);
+        let stores = state.flow_memo.stats.stores;
+        let hits = state.flow_memo.stats.hits;
+        for _ in 0..2 {
+            let saved = state.take_flow_type_cache();
+            let checkpoint = state.shared_flow.begin_query();
+            let frame = state.flow_frame_begin();
+            assert_eq!(
+                state.get_type_at_flow_node(&mut q, flow).unwrap(),
+                FlowType::Type(hit.ty)
+            );
+            let (taint, _) = state.flow_frame_end(frame);
+            if !cfg!(feature = "flow-memo-shadow") {
+                assert_ne!(taint.flags & FLAG_TYPE_CACHE, 0);
+            }
+            state.shared_flow.restore(checkpoint);
+            state.restore_flow_type_cache(saved);
+            assert_eq!(state.flow_memo.lookup(flow, &key).unwrap().epoch, 0);
+            assert_eq!(state.flow_memo.stats.stores, stores);
+        }
+        assert_eq!(state.flow_memo.stats.hits, hits + 2);
+        assert_eq!(state.flow_memo.stats.disagreements, 0);
     });
 }
 
@@ -920,7 +964,7 @@ fn structural_key_buffer_is_reused_after_success_and_rejection() {
 #[test]
 fn property_this_and_optional_chain_key_shapes() {
     let text =
-        "declare let o: { p: { q: number } }; o.p.q; o.p.q; o?.p; o['p']; (o).p; this; this;";
+        "declare let o: { p: { q: number } }; o.p.q; o.p.q; o.p.r; o?.p; o['p']; (o).p; this; this;";
     with_program_state(&[("a.ts", text)], &CompilerOptions::default(), |state| {
         for node in identifiers(state, "o") {
             state.get_resolved_symbol(node).unwrap();
@@ -938,7 +982,21 @@ fn property_this_and_optional_chain_key_shapes() {
         let key = state.flow_memo_key(&mut q).unwrap();
         let mut q2 = query(state, properties[1]);
         assert_eq!(key.full, state.flow_memo_key(&mut q2).unwrap().full);
-        assert!(key.full.windows(6).any(|bytes| bytes == b"P\x01\0\0\0p"));
+        let p = tsc_types::EscapedName::from_identifier_escaped_text("p");
+        assert_eq!(key.full[5], b'P');
+        assert_eq!(&key.full[6..10], &p.index().to_le_bytes());
+        let sibling = nodes
+            .iter()
+            .copied()
+            .find(|&node| {
+                matches!(state.data_of(node), NodeData::PropertyAccessExpression(data)
+                if state.escaped_text_of(data.name) == Some("r"))
+            })
+            .unwrap();
+        let mut other = query(state, sibling);
+        let sibling_key = state.flow_memo_key(&mut other).unwrap();
+        assert_ne!(key.full, sibling_key.full);
+        assert_ne!(key.hash, sibling_key.hash);
         for node in nodes.iter().copied().filter(|&node| {
             state.kind_of(node) == SyntaxKind::ElementAccessExpression
                 || state.binder.flags_of(node).intersects(NodeFlags::OPTIONAL_CHAIN)
@@ -1281,6 +1339,7 @@ fn checkpoints_are_node_based_and_nested_frames_do_not_steal_them() {
         let key = state.flow_memo_key(&mut q).unwrap();
         state.flow_memo.checkpoints.push(FlowId::new(1));
         let memo = FrameMemo {
+            reused_entry: false,
             key: key.clone(),
             checkpoints: 1,
             shadow: 0,
@@ -1288,6 +1347,7 @@ fn checkpoints_are_node_based_and_nested_frames_do_not_steal_them() {
         };
         state.flow_memo.checkpoints.push(FlowId::new(2));
         let nested = FrameMemo {
+            reused_entry: false,
             key: key.clone(),
             checkpoints: 2,
             shadow: 0,
@@ -1338,6 +1398,7 @@ fn checkpoints_are_node_based_and_nested_frames_do_not_steal_them() {
             2
         );
         let memo = FrameMemo {
+            reused_entry: false,
             key: key.clone(),
             checkpoints: 1,
             shadow: 0,
@@ -1386,6 +1447,7 @@ fn shared_cache_returns_settle_shadow_hits_without_filling_the_memo() {
         state.flow_memo.store(&q, FlowId::new(9), &key, hit);
         let stores = state.flow_memo.stats.stores;
         let memo = FrameMemo {
+            reused_entry: false,
             key: key.clone(),
             checkpoints: 0,
             shadow: 0,
@@ -1485,6 +1547,7 @@ fn shared_effects_and_inline_reduce_contexts_block_stores() {
         state.flow_analysis_disabled = false;
         let key = q.memo_key.clone().unwrap();
         let memo = FrameMemo {
+            reused_entry: false,
             key: key.clone(),
             checkpoints: 0,
             shadow: 0,

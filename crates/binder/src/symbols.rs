@@ -30,7 +30,7 @@ pub use declarations::{DeclarationItem, DeclarationIter, DeclarationPool, Declar
 /// `exports` lazily on first insertion; here an empty table means
 /// "absent" — the audit format cannot distinguish the two, and no
 /// ported code branches on table existence alone.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Symbol {
     pub flags: SymbolFlags,
     /// tsc escapedName: stored pre-escaped via
@@ -38,24 +38,33 @@ pub struct Symbol {
     /// are inserted verbatim, which is exactly why user `__call`
     /// escapes to `___call` and cannot collide.
     pub escaped_name: EscapedName,
-    /// tsc Symbol.declarations; read through [`Symbol::declarations`].
-    declarations: Declarations,
     /// addDeclarationToSymbol: FIRST value declaration wins.
     pub value_declaration: Option<NodeId>,
     pub parent: Option<SymbolId>,
-    /// The member and export tables, the local ↔ export link and the fields
-    /// few symbols set; see [`Symbol::members`] and [`Symbol::extras`].
-    extras: Option<Box<SymbolExtras>>,
+    /// tsc Symbol.declarations and the optional member and export tables.
+    details: declarations::SymbolDetails,
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Symbol>() == 32);
+const _: () = assert!(std::mem::size_of::<Symbol>() == 24);
+
+impl std::fmt::Debug for Symbol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Symbol")
+            .field("flags", &self.flags)
+            .field("escaped_name", &self.escaped_name)
+            .field("declarations", &self.declarations())
+            .field("value_declaration", &self.value_declaration)
+            .field("parent", &self.parent)
+            .field("extras", &self.details.extras())
+            .finish()
+    }
+}
 
 /// The [`Symbol`] fields most symbols leave empty: the member, export and UMD
 /// global-export tables, the JS assignment-declaration members and two
-/// binder latches. They live in one box allocated on the first write, so
-/// every other symbol, including the millions of property symbols a checker
-/// instantiates, pays one pointer for them.
+/// binder latches. On first write they share a box with the declaration
+/// list header, so symbols without them need no additional pointer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SymbolExtras {
     /// tsc Symbol.members. Shared with every checker that resolves this
@@ -143,35 +152,60 @@ impl Symbol {
         Self {
             flags,
             escaped_name,
-            declarations: Declarations::new(),
             value_declaration: None,
             parent: None,
-            extras: None,
+            details: declarations::SymbolDetails::new(),
         }
+    }
+
+    /// The record of an instantiated symbol. It shares the original's
+    /// immutable declaration list for the duration of the check.
+    #[inline]
+    pub fn instantiated(&self) -> Self {
+        Self {
+            flags: self.flags | SymbolFlags::TRANSIENT,
+            escaped_name: self.escaped_name,
+            value_declaration: self.value_declaration,
+            parent: self.parent,
+            details: self.details.declarations_only(),
+        }
+    }
+
+    /// Copy the first declaration, reading a singleton directly from the header.
+    #[inline]
+    pub fn first_declaration(&self) -> Option<NodeId> {
+        self.declaration_list().first_node()
     }
 
     /// tsc Symbol.declarations, in declaration order.
     #[inline]
     pub fn declarations(&self) -> &[NodeId] {
-        &self.declarations
+        self.details.declarations()
+    }
+
+    /// Install the first declaration if there are no prior declarations
+    /// or extra fields (including the const-enum-only module flag).
+    #[inline]
+    pub(crate) fn try_add_first_declaration(&mut self, node: NodeId) -> bool {
+        self.details.try_init(node)
     }
 
     /// The declaration list itself, for a symbol that carries the same
     /// declarations as this one (tsgo copies the slice header).
     pub fn declaration_list(&self) -> Declarations {
-        self.declarations
+        self.details.list()
     }
 
     /// Give the symbol a declaration list its arena's pool issued (or one
     /// another symbol of a live arena carries).
     pub fn set_declarations(&mut self, declarations: Declarations) {
-        self.declarations = declarations;
+        self.details.set(declarations);
     }
 
     /// The fields few symbols set; their defaults when none was written.
     pub fn extras(&self) -> &SymbolExtras {
         static ABSENT: std::sync::OnceLock<SymbolExtras> = std::sync::OnceLock::new();
-        match &self.extras {
+        match self.details.extras() {
             Some(extras) => extras,
             None => ABSENT.get_or_init(|| SymbolExtras {
                 members: Arc::default(),
@@ -196,8 +230,8 @@ impl Symbol {
     /// tsc Symbol.exportSymbol: the export a local symbol stands for.
     #[inline]
     pub fn export_symbol(&self) -> Option<SymbolId> {
-        self.extras
-            .as_deref()
+        self.details
+            .extras()
             .and_then(|extras| extras.export_symbol)
     }
 
@@ -218,26 +252,29 @@ impl Symbol {
 
     /// The fields few symbols set, for writing; allocated on first use.
     pub fn extras_mut(&mut self) -> &mut SymbolExtras {
-        self.extras.get_or_insert_with(Box::default)
+        self.details.extras_mut()
     }
 
     /// The member, export and global-export tables (none without extras).
     pub fn tables(&self) -> impl Iterator<Item = &Arc<SymbolTable>> {
-        self.extras
-            .as_deref()
+        self.details
+            .extras()
             .into_iter()
             .flat_map(|extras| [&extras.members, &extras.exports, &extras.global_exports])
     }
 
     /// The member, export and global-export tables, for rewriting.
     pub(crate) fn tables_mut(&mut self) -> impl Iterator<Item = &mut Arc<SymbolTable>> {
-        self.extras.as_deref_mut().into_iter().flat_map(|extras| {
-            [
-                &mut extras.members,
-                &mut extras.exports,
-                &mut extras.global_exports,
-            ]
-        })
+        self.details
+            .existing_extras_mut()
+            .into_iter()
+            .flat_map(|extras| {
+                [
+                    &mut extras.members,
+                    &mut extras.exports,
+                    &mut extras.global_exports,
+                ]
+            })
     }
 }
 
@@ -279,7 +316,7 @@ impl Clone for SymbolArena {
         let mut declarations = DeclarationPool::with_chunk_capacity(declaration_chunk(self.base));
         let mut symbols = self.symbols.clone();
         for symbol in symbols.iter_mut() {
-            symbol.declarations = declarations.alloc(&symbol.declarations);
+            symbol.set_declarations(declarations.alloc(symbol.declarations()));
         }
         Self {
             symbols,
@@ -382,10 +419,7 @@ impl SymbolArena {
                     .entry(std::sync::Arc::as_ptr(table))
                     .or_insert_with(|| table.heap_bytes());
             }
-            if let Some(extras) = &symbol.extras {
-                owned += std::mem::size_of::<SymbolExtras>()
-                    + extras.assignment_declaration_members.heap_bytes();
-            }
+            owned += symbol.details.heap_bytes();
         }
         (
             self.symbols.len(),
@@ -430,21 +464,21 @@ impl SymbolArena {
     /// Give `symbol` the declaration list `nodes`.
     pub fn set_declarations_from(&mut self, symbol: SymbolId, nodes: &[NodeId]) {
         let declarations = self.declarations.alloc(nodes);
-        self.symbol_mut(symbol).declarations = declarations;
+        self.symbol_mut(symbol).set_declarations(declarations);
     }
 
     /// Append `declaration` to `symbol`'s list (addDeclarationToSymbol).
     pub fn push_declaration(&mut self, symbol: SymbolId, declaration: NodeId) {
-        let list = self.symbol(symbol).declarations;
+        let list = self.symbol(symbol).declaration_list();
         let declarations = self.declarations.append(list, declaration);
-        self.symbol_mut(symbol).declarations = declarations;
+        self.symbol_mut(symbol).set_declarations(declarations);
     }
 
     /// Append `declarations` to `symbol`'s list (mergeSymbol).
     pub fn extend_declarations(&mut self, symbol: SymbolId, declarations: &[NodeId]) {
-        let list = self.symbol(symbol).declarations;
+        let list = self.symbol(symbol).declaration_list();
         let joined = self.declarations.extend(list, declarations);
-        self.symbol_mut(symbol).declarations = joined;
+        self.symbol_mut(symbol).set_declarations(joined);
     }
 
     /// Room for `additional` more symbols without moving the arena: a
@@ -487,21 +521,33 @@ impl SymbolArena {
         flags: SymbolFlags,
         escaped_name: EscapedName,
     ) -> Result<SymbolId, SymbolArenaExhausted> {
+        self.try_push(Symbol::new(flags, escaped_name))
+    }
+
+    /// Append an initialized symbol without first writing an empty
+    /// record and then looking it up again.
+    #[inline]
+    pub fn alloc_symbol(&mut self, symbol: Symbol) -> SymbolId {
+        self.try_push(symbol)
+            .expect("symbol identity space exhausted")
+    }
+
+    #[inline]
+    fn try_push(&mut self, symbol: Symbol) -> Result<SymbolId, SymbolArenaExhausted> {
         let transient = self.base >= TRANSIENT_SYMBOL_BIT;
         let limit = if transient {
             u32::MAX
         } else {
             TRANSIENT_SYMBOL_BIT
         };
-        let offset = u32::try_from(self.symbols.len())
-            .map_err(|_| SymbolArenaExhausted { transient, limit })?;
-        let raw = self
-            .base
-            .checked_add(offset)
-            .filter(|raw| *raw < limit)
-            .ok_or(SymbolArenaExhausted { transient, limit })?;
-        let id = SymbolId::new(raw);
-        self.symbols.push(Symbol::new(flags, escaped_name));
+        // The whole half-open range [base, limit) fits in u32. Check
+        // the remaining space before narrowing or adding the offset.
+        let offset = self.symbols.len();
+        if offset >= (limit - self.base) as usize {
+            return Err(SymbolArenaExhausted { transient, limit });
+        }
+        let id = SymbolId::new(self.base + offset as u32);
+        self.symbols.push(symbol);
         Ok(id)
     }
 
@@ -561,8 +607,8 @@ impl SymbolArena {
                 relocation.symbol(parent)?;
             }
             if let Some(export_symbol) = symbol
-                .extras
-                .as_deref_mut()
+                .details
+                .existing_extras_mut()
                 .and_then(|extras| extras.export_symbol.as_mut())
             {
                 relocation.symbol(export_symbol)?;
@@ -637,8 +683,7 @@ impl SymbolArena {
 
     /// The symbol `id`, which this arena holds: one load, as
     /// `TypeTables::type_of` reads a type (the index is checked in debug
-    /// builds only; a checker reads its transient symbols here 200 million
-    /// times on six real projects).
+    /// builds only).
     #[inline]
     pub fn symbol(&self, id: SymbolId) -> &Symbol {
         debug_assert!(
@@ -648,6 +693,17 @@ impl SymbolArena {
             self.symbols.len()
         );
         self.symbols.record(id.index().wrapping_sub(self.base))
+    }
+
+    /// Read a live symbol of the checker's transient arena. Its first
+    /// identity is fixed, so the low bits are the record offset without
+    /// loading the arena's base. Other arenas (including relocated file
+    /// binders) use [`Self::symbol`].
+    #[inline]
+    pub fn transient_symbol(&self, id: SymbolId) -> &Symbol {
+        debug_assert_eq!(self.base, TRANSIENT_SYMBOL_BIT);
+        debug_assert_ne!(id.index() & TRANSIENT_SYMBOL_BIT, 0);
+        self.symbols.record(id.index() & !TRANSIENT_SYMBOL_BIT)
     }
 
     /// The symbol `id` if this arena holds it: the checked read for

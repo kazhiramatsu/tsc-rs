@@ -251,6 +251,15 @@ pub struct InstantiationMiss {
     plain_hash: Option<u32>,
 }
 
+impl InstantiationMiss {
+    /// The ordered type arguments interned by the lookup, including on
+    /// the alias and single-signature paths.
+    #[inline]
+    pub fn arguments(&self) -> TypeListId {
+        self.key.arguments
+    }
+}
+
 /// A bounded front of the instantiations map for its commonest key: a
 /// target with one or two type arguments, no alias and no single-signature
 /// mark. Such a key lies in a slot with its answer — sixteen bytes, at the
@@ -539,6 +548,9 @@ pub struct TypeTables {
     /// of the text's canonical WTF-8 bytes (byte equality is UTF-16
     /// equality), so the text is held once.
     string_literal_types: hashbrown::HashTable<(LiteralTextId, TypeId)>,
+    /// The regular type of a literal is fixed at insertion. Short keys
+    /// hold all of its canonical bytes. Clear with `string_literal_types`.
+    recent_literals: Box<[Option<ShortLiteral>; 1 << RECENT_LITERAL_BITS]>,
     /// The checker's bump arena (see `tsc_arena`): records in creation
     /// order, never moved and never freed one by one; the whole arena goes
     /// with the tables. A thread that takes the tables over from another
@@ -555,6 +567,12 @@ pub struct TypeTables {
     list_bytes: usize,
     /// The interned lists' ids by the list's hash.
     list_ids: hashbrown::HashTable<TypeListId>,
+    /// Recent one- and two-element lists, keyed by both type ids. A list is
+    /// immutable for the life of its arena. Clear these ids with list_ids.
+    recent_lists: Box<[Option<(u64, TypeListId)>; RECENT_LISTS]>,
+    /// Lists whose contents do not fit the exact short key. The tag can
+    /// reject a candidate, but only its immutable items prove equality.
+    other_lists: Box<[Option<(u32, TypeListId)>; RECENT_LISTS]>,
     /// A list buffer reused by the builders that extend an interned list
     /// (no allocation per call).
     scratch_list: Vec<TypeId>,
@@ -779,13 +797,41 @@ fn list_at(id: TypeListId) -> &'static [TypeId] {
     list_ref(id).items()
 }
 
+const RECENT_LISTS: usize = 256;
+
+/// Positions are nonzero, so an absent second argument is unambiguous.
+#[inline]
+fn short_list_key(types: &[TypeId]) -> Option<u64> {
+    match types {
+        [a] => Some(u64::from(a.position())),
+        [a, b] => Some(u64::from(a.position()) | (u64::from(b.position()) << 32)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn short_list_mix(key: u64) -> u64 {
+    key.wrapping_mul(0xd6e8_feb8_6659_fd93)
+}
+
+#[inline]
+fn short_list_slot(key: u64) -> usize {
+    (short_list_mix(key) >> (64 - RECENT_LISTS.ilog2())) as usize
+}
+
 /// The 32 bits of a type list's hash a list keeps in its header.
 #[inline]
 fn type_list_hash_bits(types: &[TypeId]) -> u32 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = rustc_hash::FxHasher::default();
-    types.hash(&mut hasher);
-    let mixed = hasher.finish();
+    let mixed = if let Some(key) = short_list_key(types) {
+        // Reuse the slot computation on a miss. The table still checks
+        // the complete list, including its length.
+        short_list_mix(key)
+    } else {
+        let mut hasher = rustc_hash::FxHasher::default();
+        types.hash(&mut hasher);
+        hasher.finish()
+    };
     (mixed ^ (mixed >> 32)) as u32
 }
 
@@ -891,6 +937,16 @@ fn hash_template_literal_key<'a>(
     hasher.finish()
 }
 
+const RECENT_LITERAL_BITS: u32 = 8;
+
+#[derive(Clone, Copy)]
+struct ShortLiteral {
+    a: u64,
+    b: u64,
+    len: u32,
+    id: TypeId,
+}
+
 /// The hash of a string literal's text, by its canonical WTF-8 bytes.
 #[inline]
 fn hash_literal_text(bytes: &[u8]) -> u64 {
@@ -974,6 +1030,9 @@ impl TypeTables {
         release_table(&mut self.instantiations.plain);
         release(&mut self.instantiations.full);
         release_table(&mut self.list_ids);
+        self.recent_literals.fill(None);
+        self.recent_lists.fill(None);
+        self.other_lists.fill(None);
         release_table(&mut self.string_literal_types);
         release_table(&mut self.template_literal_types);
     }
@@ -1060,10 +1119,14 @@ impl TypeTables {
                 .sum::<usize>();
         usage.string_literals = self.string_literal_types.len();
         usage.string_literal_map_bytes = self.string_literal_types.capacity()
-            * (std::mem::size_of::<(LiteralTextId, TypeId)>() + 1);
+            * (std::mem::size_of::<(LiteralTextId, TypeId)>() + 1)
+            + std::mem::size_of_val(&*self.recent_literals);
         usage.type_lists = self.list_ids.len();
-        usage.type_list_map_bytes =
-            self.list_ids.capacity() * (std::mem::size_of::<TypeListId>() + 1) + self.list_bytes;
+        usage.type_list_map_bytes = self.list_ids.capacity()
+            * (std::mem::size_of::<TypeListId>() + 1)
+            + std::mem::size_of_val(&*self.recent_lists)
+            + std::mem::size_of_val(&*self.other_lists)
+            + self.list_bytes;
         usage.string_keyed_entries += self.tuple_types.len() + self.template_literal_types.len();
         usage.string_keyed_bytes += self.tuple_types.capacity()
             * (std::mem::size_of::<TupleTargetKey>() + 1)
@@ -1163,12 +1226,15 @@ impl TypeTables {
                 unique_literal: TypeId::new(0),
             },
             string_literal_types: hashbrown::HashTable::new(),
+            recent_literals: Box::new([None; 1 << RECENT_LITERAL_BITS]),
             arena: tsc_arena::LocalArena::new(arena_owner),
             arena_owner,
             list_bytes: 0,
             scratch_list: Vec::new(),
             union_scratch: Vec::new(),
             list_ids: hashbrown::HashTable::new(),
+            recent_lists: Box::new([None; RECENT_LISTS]),
+            other_lists: Box::new([None; RECENT_LISTS]),
             empty_list: TypeListId::new(0),
             literal_texts: LiteralTexts::default(),
             literal_scratch: Vec::new(),
@@ -1205,6 +1271,9 @@ impl TypeTables {
     /// Move owned records and payloads to a detached one-shot cleanup owner.
     /// Its identity range stays reserved even after that owner is destroyed.
     pub fn take_finished_storage(&mut self) -> impl Send + 'static {
+        self.recent_literals.fill(None);
+        self.recent_lists.fill(None);
+        self.other_lists.fill(None);
         let lease = std::mem::ManuallyDrop::new(self.lease.take());
         (
             std::mem::take(&mut self.types),
@@ -1275,8 +1344,11 @@ impl TypeTables {
     /// reservation sizes; counted from its creation on).
     pub fn reserved_lookup_bytes(&self) -> usize {
         self.list_ids.capacity() * (std::mem::size_of::<TypeListId>() + 1)
+            + std::mem::size_of_val(&*self.recent_lists)
+            + std::mem::size_of_val(&*self.other_lists)
             + self.string_literal_types.capacity()
                 * (std::mem::size_of::<(LiteralTextId, TypeId)>() + 1)
+            + std::mem::size_of_val(&*self.recent_literals)
             + self.instantiations.plain.capacity() * (std::mem::size_of::<PlainInstantiation>() + 1)
             + InstantiationFront::SLOTS * std::mem::size_of::<[u32; 4]>()
     }
@@ -2064,9 +2136,44 @@ impl TypeTables {
     /// tsc-port: getStringLiteralType @6.0.3
     /// tsc-hash: e7516536a59ae1f2232f916cde9c1fd2fe6c1ab99c9469c9ce15761178d84a0d
     /// tsc-span: _tsc.js:63083-63086
+    #[inline]
     pub fn get_string_literal_type<'a>(&mut self, value: impl Into<crate::JsStr<'a>>) -> TypeId {
-        let value = value.into();
+        self.intern_string_literal(value.into())
+    }
+
+    fn intern_string_literal(&mut self, value: crate::JsStr<'_>) -> TypeId {
         crate::perf::bump(crate::perf::PerfCounter::StringLiteralLookups);
+        let bytes = value.as_bytes();
+        if bytes.len() > 16 {
+            return self.intern_literal_text(value);
+        }
+        let (a, b, index) = crate::names::short_text_slot(bytes, RECENT_LITERAL_BITS);
+        if let Some(slot) = self.recent_literals[index] {
+            if slot.len as usize == bytes.len() && slot.a == a && slot.b == b {
+                debug_assert_eq!(
+                    self.string_literal_types
+                        .find(hash_literal_text(bytes), |&(text, _)| self
+                            .literal_texts
+                            .bytes(text)
+                            == bytes)
+                        .map(|&(_, id)| id),
+                    Some(slot.id)
+                );
+                crate::perf::bump(crate::perf::PerfCounter::StringLiteralHits);
+                return slot.id;
+            }
+        }
+        let id = self.intern_literal_text(value);
+        self.recent_literals[index] = Some(ShortLiteral {
+            a,
+            b,
+            len: bytes.len() as u32,
+            id,
+        });
+        id
+    }
+
+    fn intern_literal_text(&mut self, value: crate::JsStr<'_>) -> TypeId {
         let bytes = value.as_bytes();
         let hash = hash_literal_text(bytes);
         let texts = &self.literal_texts;
@@ -2233,10 +2340,44 @@ impl TypeTables {
         self.intern_type_list_with_hash(types, hash_type_list(types))
     }
 
-    /// `hash` is the list's [`hash_type_list`]; its low 32 bits are the bits
-    /// the list keeps in its header.
+    /// Include misses from the instantiation and union tables in the
+    /// recent lists. Those callers have already computed the list hash.
+    #[inline]
     fn intern_type_list_with_hash(&mut self, types: &[TypeId], hash: u64) -> TypeListId {
         debug_assert_eq!(hash, hash_type_list(types));
+        let Some(key) = short_list_key(types) else {
+            let tag = hash as u32;
+            let index = (tag >> 8) as usize % RECENT_LISTS;
+            if let Some((candidate, id)) = self.other_lists[index] {
+                if tag == candidate && list_at(id) == types {
+                    debug_assert_eq!(
+                        self.list_ids.find(hash, |&id| list_at(id) == types),
+                        Some(&id)
+                    );
+                    return id;
+                }
+            }
+            let id = self.intern_uncached_list(types, hash);
+            self.other_lists[index] = Some((tag, id));
+            return id;
+        };
+        let index = short_list_slot(key);
+        if let Some((tag, id)) = self.recent_lists[index] {
+            if tag == key {
+                debug_assert_eq!(
+                    self.list_ids.find(hash, |&id| list_at(id) == types),
+                    Some(&id)
+                );
+                return id;
+            }
+        }
+        let id = self.intern_uncached_list(types, hash);
+        self.recent_lists[index] = Some((key, id));
+        id
+    }
+
+    /// The list keeps the low 32 bits of the hash in its header.
+    fn intern_uncached_list(&mut self, types: &[TypeId], hash: u64) -> TypeListId {
         if let Some(&id) = self.list_ids.find(hash, |&id| list_at(id) == types) {
             return id;
         }

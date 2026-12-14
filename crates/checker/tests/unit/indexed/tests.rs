@@ -53,6 +53,25 @@ fn keyof_type_literal_yields_the_literal_union() {
 }
 
 #[test]
+fn keyof_unescapes_only_identifier_names_and_preserves_utf16() {
+    with_program_state(
+        &[(
+            "a.ts",
+            r#"
+            declare var v: keyof { __a: number; "___a": number; "\uD800": number };
+            declare var w: "__a" | "___a" | "\uD800";
+        "#,
+        )],
+        &CompilerOptions::default(),
+        |state| {
+            let actual = annotation_type(state, "v");
+            let expected = annotation_type(state, "w");
+            assert_eq!(actual, expected);
+        },
+    );
+}
+
+#[test]
 fn keyof_with_string_index_signature_widens_to_string_or_number() {
     with_program_state(
         &[(

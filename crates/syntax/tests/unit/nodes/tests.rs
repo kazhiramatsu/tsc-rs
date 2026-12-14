@@ -69,6 +69,10 @@ fn a_payload_past_three_slots_spills_its_cold_fields_to_a_tail() {
     });
     let inline = record(&hot, None, &mut tails);
     assert_eq!(inline.data(), hot);
+    assert_eq!(inline.name_field(), node(1));
+    assert_eq!(inline.body_field(), node(3));
+    assert_eq!(inline.modifiers_field(), None);
+    assert_eq!(inline.question_token_field(), None);
     assert_eq!(tails.chunk_words(), 0, "no tail for the hot slots alone");
     // Every slot, a JSDoc list: the tail holds the rest.
     let full = NodeData::MethodDeclaration(MethodDeclarationData {
@@ -84,6 +88,13 @@ fn a_payload_past_three_slots_spills_its_cold_fields_to_a_tail() {
     });
     let spilled = record(&full, array(10), &mut tails);
     assert_eq!(spilled.data(), full);
+    assert_eq!(spilled.name_field(), node(1));
+    assert_eq!(spilled.body_field(), node(3));
+    assert_eq!(spilled.type_field(), node(5));
+    assert_eq!(spilled.question_token_field(), node(7));
+    assert_eq!(spilled.modifiers_field(), array(9));
+    assert_eq!(spilled.initializer_field(), None);
+    assert_eq!(spilled.expression_field(), None);
     assert_eq!(spilled.js_doc(), array(10));
     assert!(tails.chunk_words() > 0);
     // A copy of the record reads the same payload; a copy's own tail too.

@@ -225,6 +225,34 @@ fn bulk_bodies_keep_unicode_directive_lines_and_bounded_lookahead() {
 }
 
 #[test]
+fn identifier_words_match_the_byte_table_at_every_offset_and_bound() {
+    let sample = *b"01234567Zz_A$aa9az09$Z_X";
+    for i in 0..sample.len() {
+        for byte in u8::MIN..=u8::MAX {
+            let mut bytes = sample;
+            bytes[i] = byte;
+            for end in 0..=bytes.len() {
+                let expected = if IDENTIFIER_PART[byte as usize] {
+                    end
+                } else {
+                    end.min(i)
+                };
+                assert_eq!(
+                    ascii_identifier_run(&bytes[..end]),
+                    expected,
+                    "{i} {byte} {end}"
+                );
+            }
+        }
+    }
+    for i in 0..8 {
+        let mut bytes = [0xff; 8];
+        bytes[..i].fill(b'_');
+        assert_eq!(ascii_identifier_run(&bytes), i);
+    }
+}
+
+#[test]
 fn ascii_identifier_answers_and_mixed_continuations() {
     let starts = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_";
     for byte in 0..=127u8 {
@@ -2081,5 +2109,33 @@ fn a_directive_follows_only_slashes_asterisks_and_white_space() {
         ),
     ] {
         assert_eq!(kinds(text), expected, "{text:?}");
+    }
+}
+
+#[test]
+fn skipping_the_first_trivia_byte_preserves_line_breaks_and_token_ranges() {
+    for gap in [
+        " ", "\n", "\r", "\r\n", "  \n\t", "\u{b}", "\u{c}", "\t \r \n",
+    ] {
+        for next in ["x", "(", "Ω", ""] {
+            let text = format!("x{gap}{next}");
+            let mut scanner = Scanner::new(&text, LanguageVariant::Standard);
+            assert_eq!(scanner.scan(), SyntaxKind::Identifier);
+            let token = scanner.scan();
+            let expected = match next {
+                "" => SyntaxKind::EndOfFileToken,
+                "(" => SyntaxKind::OpenParenToken,
+                _ => SyntaxKind::Identifier,
+            };
+            assert_eq!(token, expected, "{text:?}");
+            assert_eq!(scanner.token_start, 1 + gap.len());
+            assert_eq!(scanner.pos, text.len());
+            assert_eq!(
+                scanner
+                    .token_flags
+                    .contains(TokenFlags::PRECEDING_LINE_BREAK),
+                gap.contains(['\r', '\n'])
+            );
+        }
     }
 }

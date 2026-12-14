@@ -1443,3 +1443,35 @@ fn the_deprecation_test_answers_the_same_from_its_kept_symbols() {
         assert!(kept >= 8, "{kept}");
     });
 }
+
+#[test]
+fn combined_flags_use_the_exact_declaration_on_a_slot_collision() {
+    use tsc_syntax::SyntaxKind;
+    use tsc_types::NodeFlags;
+    with_program_state(
+        &[("a.ts", "/** @deprecated */ const old = 1; let current = 2;")],
+        &CompilerOptions::default(),
+        |state| {
+            let mut declarations: Vec<_> = state
+                .binder
+                .source(0)
+                .arena
+                .node_ids()
+                .filter(|&id| state.kind_of(id) == SyntaxKind::VariableDeclaration)
+                .collect();
+            declarations.sort_by_key(|&id| state.pos_of(id));
+            let [old, current] = declarations[..] else {
+                unreachable!()
+            };
+            let slot = &state.combined_node_flags_cache
+                [old.index() as usize % state.combined_node_flags_cache.len()];
+            let flags = state.get_combined_node_flags_cached(current);
+            assert!(!flags.intersects(NodeFlags::DEPRECATED));
+            slot.set(Some((current, flags)));
+            assert!(state.is_deprecated_declaration(old));
+            assert_eq!(slot.get().unwrap().0, old);
+            assert!(state.is_deprecated_declaration(old));
+            assert!(!state.is_deprecated_declaration(current));
+        },
+    );
+}

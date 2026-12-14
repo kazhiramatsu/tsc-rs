@@ -1710,6 +1710,9 @@ impl<'a> CheckerState<'a> {
         type1: TypeId,
         type2: TypeId,
     ) -> CheckResult<bool> {
+        if self.unequal_value_literals(type1, type2) {
+            return Ok(false);
+        }
         Ok(
             self.is_type_comparable_to(type1, type2)?
                 || self.is_type_comparable_to(type2, type1)?,

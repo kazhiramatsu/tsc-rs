@@ -239,3 +239,33 @@ function many<A, B, C, D, E, F, G, H, I, J>(value: A extends B ? [C, D, E, F, G,
         );
     });
 }
+
+#[test]
+fn conditional_mapping_preserves_argument_order_across_nested_and_tail_calls() {
+    let text = r#"type Head<T> = T extends [infer X, ...unknown[]] ? X : never;
+type PickOr<T, U> = T extends string ? T : U;
+type Choose<T, A, B> = T extends number ? A : B;
+type Last<T, U> = T extends [infer X, ...infer R] ? Last<R, X> : U;
+declare let one: Head<[1, 2]>;
+declare let two: PickOr<1 | "s", 2>;
+declare let three: Choose<0, PickOr<1, 3>, 4>;
+declare let tail: Last<[1, 2, 4], never>;
+declare let expectedOne: 1;
+declare let expectedTwo: 2 | "s";
+declare let expectedThree: 3;
+declare let expectedTail: 4;"#;
+    with_program_state(&[("a.ts", text)], &CompilerOptions::default(), |state| {
+        for (name, expected) in [
+            ("one", "expectedOne"),
+            ("two", "expectedTwo"),
+            ("three", "expectedThree"),
+            ("tail", "expectedTail"),
+        ] {
+            assert_eq!(
+                annotation_type(state, name),
+                annotation_type(state, expected),
+                "{name}"
+            );
+        }
+    });
+}

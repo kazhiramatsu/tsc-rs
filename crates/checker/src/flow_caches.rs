@@ -241,9 +241,9 @@ impl FlowNodeCache {
     }
 }
 
-/// Nodes whose immutable ancestor chain has no conditional or mapped
-/// flow context before the statement/JSDoc boundary. This syntax fact
-/// survives speculative rollback; it does not cache an annotation type.
+/// Nodes outside any conditional true arm or unrenamed mapped value
+/// before the statement/JSDoc boundary. This immutable syntax fact
+/// survives speculative rollback without retaining an annotation type.
 #[derive(Debug, Default)]
 pub(crate) struct NoFlowContextNodes {
     pages: Vec<Option<Box<[u64; 512]>>>,

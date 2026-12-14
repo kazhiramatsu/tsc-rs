@@ -1,10 +1,177 @@
 //! Small owners for the hot lists and optional cold parts of checker records.
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
+use std::sync::Arc;
 
 const ADDRESS: usize = (1usize << 48) - 1;
 const EMPTY_SLICE: usize = 8;
+/// One strong reference to a slice. Use the same short representation as
+/// ThinBoxSlice for an even address in the low 48 bits and a 16-bit length.
+/// Otherwise the low tag bit marks an Arc containing the full descriptor.
+/// The latter is shared too, so a clone never allocates.
+///
+/// Both forms keep the pointer's provenance. Only the original address
+/// and metadata are passed back to Arc. In particular the count, allocation
+/// layout and support for Weak pointers are all Arc's own.
+#[repr(transparent)]
+pub struct ThinArcSlice<T> {
+    word: NonNull<()>,
+    owner: PhantomData<Arc<[T]>>,
+}
+
+// SAFETY: both representations own an Arc<[T]>, directly or through
+// another Arc, and expose only shared slices. Match Arc's bounds.
+unsafe impl<T: Send + Sync> Send for ThinArcSlice<T> {}
+// SAFETY: as for Send, the shared owners use Arc's atomic reference count.
+unsafe impl<T: Send + Sync> Sync for ThinArcSlice<T> {}
+
+impl<T> ThinArcSlice<T> {
+    #[inline]
+    pub fn new(list: Arc<[T]>) -> Self {
+        let len = list.len();
+        let addr = list.as_ptr().addr();
+        if len > u16::MAX as usize || addr > ADDRESS || addr & 1 != 0 {
+            return Self::indirect(list);
+        }
+        let raw = Arc::into_raw(list).cast::<()>();
+        let word = NonNull::new(raw.cast_mut()).expect("Arc is non-null");
+        Self {
+            word: word.map_addr(|p| p | (len << 48)),
+            owner: PhantomData,
+        }
+    }
+
+    #[inline(never)]
+    fn indirect(list: Arc<[T]>) -> Self {
+        // The payload of the extra Arc is itself an Arc, so its address
+        // is pointer aligned even if the slice has byte alignment.
+        let raw = Arc::into_raw(Arc::new(list)).cast::<()>();
+        let word = NonNull::new(raw.cast_mut()).expect("Arc is non-null");
+        Self {
+            word: word.map_addr(|p| p | 1),
+            owner: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn full(&self) -> bool {
+        self.word.addr().get() & 1 != 0
+    }
+
+    #[inline]
+    fn direct_ptr(&self) -> *const [T] {
+        debug_assert!(!self.full());
+        let data = self
+            .word
+            .as_ptr()
+            .map_addr(|addr| addr & ADDRESS)
+            .cast::<T>();
+        std::ptr::slice_from_raw_parts(data, self.word.addr().get() >> 48)
+    }
+
+    #[inline]
+    fn descriptor_ptr(&self) -> *const Arc<[T]> {
+        debug_assert!(self.full());
+        self.word.as_ptr().map_addr(|addr| addr & !1).cast()
+    }
+
+    /// Extra shared storage, if any, for accounting by allocation identity.
+    pub fn descriptor(&self) -> Option<Arc<Arc<[T]>>> {
+        self.full().then(|| {
+            let raw = self.descriptor_ptr();
+            // SAFETY: self holds one strong count on this descriptor.
+            // Transfer the additional count to the returned Arc.
+            unsafe {
+                Arc::increment_strong_count(raw);
+                Arc::from_raw(raw)
+            }
+        })
+    }
+
+    /// A handle to the original allocation, including in the indirect case.
+    pub fn to_arc(&self) -> Arc<[T]> {
+        if self.full() {
+            // SAFETY: the untagged descriptor lives for this borrow.
+            return unsafe { Arc::clone(&*self.descriptor_ptr()) };
+        }
+        let raw = self.direct_ptr();
+        // SAFETY: the original Arc pointer is live. Give the returned Arc
+        // its own strong count without consuming this handle's count.
+        unsafe {
+            Arc::increment_strong_count(raw);
+            Arc::from_raw(raw)
+        }
+    }
+}
+
+impl<T> Deref for ThinArcSlice<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        // SAFETY: the tag selects exactly the pointer from into_raw. This
+        // handle keeps the corresponding allocation alive for the borrow.
+        unsafe {
+            if self.full() {
+                &*self.descriptor_ptr()
+            } else {
+                &*self.direct_ptr()
+            }
+        }
+    }
+}
+
+impl<T> Clone for ThinArcSlice<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        // SAFETY: self keeps the selected allocation live, and the new
+        // handle takes exactly the additional strong count.
+        unsafe {
+            if self.full() {
+                Arc::increment_strong_count(self.descriptor_ptr());
+            } else {
+                Arc::increment_strong_count(self.direct_ptr());
+            }
+        }
+        Self {
+            word: self.word,
+            owner: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for ThinArcSlice<T> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: give back the one strong count acquired at construction
+        // or cloning. Neither form exposes its tagged pointer to Arc.
+        unsafe {
+            if self.full() {
+                Arc::decrement_strong_count(self.descriptor_ptr());
+            } else {
+                Arc::decrement_strong_count(self.direct_ptr());
+            }
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for ThinArcSlice<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: PartialEq> PartialEq for ThinArcSlice<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: Eq> Eq for ThinArcSlice<T> {}
+
 /// A one-word boxed slice owner. Large lengths and addresses use a full
 /// descriptor; no element identity or supported length is truncated.
 #[repr(transparent)]
@@ -669,5 +836,82 @@ mod tests {
         assert_eq!(owner.kind(), 2);
         assert!(owner.tag(1));
         assert!(owner.get().is_none());
+    }
+}
+
+#[cfg(test)]
+mod shared_slice_tests {
+    use super::ThinArcSlice;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn short_and_long_slices_keep_the_original_allocation() {
+        assert_eq!(size_of::<Option<ThinArcSlice<u8>>>(), size_of::<usize>());
+        for n in [0, 1, 257, 65535, 65536, 65537] {
+            let source: Arc<[u8]> = vec![37; n].into();
+            let weak = Arc::downgrade(&source);
+            let short = ThinArcSlice::new(source.clone());
+            let wide = ThinArcSlice::indirect(source.clone());
+            assert_eq!(
+                short.full(),
+                n > 65535 || source.as_ptr().addr() >> 48 != 0 || source.as_ptr().addr() & 1 != 0
+            );
+            assert_eq!(short, wide);
+            assert!(Arc::ptr_eq(&source, &short.to_arc()));
+            assert!(Arc::ptr_eq(&source, &wide.to_arc()));
+            let clone = wide.clone();
+            assert!(Arc::ptr_eq(
+                &wide.descriptor().unwrap(),
+                &clone.descriptor().unwrap()
+            ));
+            drop((short, source, wide));
+            assert_eq!(clone.len(), n);
+            assert_eq!(clone.first().copied(), (n > 0).then_some(37));
+            assert_eq!(weak.strong_count(), 1);
+            drop(clone);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn slice_elements_drop_once_and_can_outlive_the_original_thread() {
+        #[repr(align(64))]
+        struct Element(Arc<AtomicUsize>);
+        impl Drop for Element {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for indirect in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let list: Arc<[_]> = (0..4).map(|_| Element(drops.clone())).collect();
+            let owner = if indirect {
+                ThinArcSlice::indirect(list)
+            } else {
+                ThinArcSlice::new(list)
+            };
+            let reader = owner.clone();
+            let worker = std::thread::spawn(move || {
+                let copy = reader.clone();
+                assert_eq!(copy.len(), 4);
+                assert_eq!(copy[0].0.load(Ordering::Relaxed), 0);
+                copy
+            });
+            drop(owner);
+            let last = worker.join().unwrap();
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            drop(last);
+            assert_eq!(drops.load(Ordering::Relaxed), 4);
+        }
+    }
+
+    #[test]
+    fn shared_zero_sized_elements_keep_their_length() {
+        for n in [0, 23, 65536] {
+            let list = ThinArcSlice::new(Arc::from(vec![(); n]));
+            assert_eq!(list.len(), n);
+            assert_eq!(list.clone().to_arc().len(), n);
+        }
     }
 }

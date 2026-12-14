@@ -58,6 +58,39 @@ pub(crate) enum Ancestor {
 
 pub(crate) type ControlFlowContainerSlot = std::cell::Cell<Option<(NodeId, Option<NodeId>)>>;
 
+// Both ancestor walks classify every intervening node. Only a function
+// expression or arrow needs a further look at how its parent uses it.
+#[derive(Clone, Copy)]
+enum ContainerKind {
+    Neither,
+    Block,
+    Flow,
+    Function,
+    PossibleIife,
+}
+
+const CONTAINER_KINDS: [ContainerKind; SyntaxKind::Count as usize + 1] = {
+    let mut kinds = [ContainerKind::Neither; SyntaxKind::Count as usize + 1];
+    let mut i = 0;
+    while i < kinds.len() {
+        if let Some(kind) = SyntaxKind::from_u16(i as u16) {
+            kinds[i] = match kind {
+                SyntaxKind::FunctionExpression | SyntaxKind::ArrowFunction => {
+                    ContainerKind::PossibleIife
+                }
+                SyntaxKind::Block => ContainerKind::Block,
+                SyntaxKind::ModuleBlock
+                | SyntaxKind::SourceFile
+                | SyntaxKind::PropertyDeclaration => ContainerKind::Flow,
+                _ if node_util::is_function_like_kind(kind) => ContainerKind::Function,
+                _ => ContainerKind::Neither,
+            };
+        }
+        i += 1;
+    }
+    kinds
+};
+
 impl<'a> CheckerState<'a> {
     /// tsc findAncestor (12299): walk node.parent upward until the
     /// callback answers Yes (return that node) or Quit (return None).
@@ -106,7 +139,33 @@ impl<'a> CheckerState<'a> {
         check_mode: CheckMode,
         force_tuple: bool,
     ) -> CheckResult<TypeId> {
+        if self.tracer.is_some() {
+            return self.check_traced_expression(node, check_mode, force_tuple);
+        }
+        self.check_expression_body(node, check_mode, force_tuple)
+    }
+
+    // Only a traced expression needs to hold a sample across recursive
+    // calls or drop it when the check ends.
+    #[cold]
+    #[inline(never)]
+    fn check_traced_expression(
+        &mut self,
+        node: NodeId,
+        check_mode: CheckMode,
+        force_tuple: bool,
+    ) -> CheckResult<TypeId> {
         let _sample = self.trace_node_sample("checkExpression", node);
+        self.check_expression_body(node, check_mode, force_tuple)
+    }
+
+    #[inline(never)]
+    fn check_expression_body(
+        &mut self,
+        node: NodeId,
+        check_mode: CheckMode,
+        force_tuple: bool,
+    ) -> CheckResult<TypeId> {
         self.expression_checks = self.expression_checks.wrapping_add(1);
         let save_current_node = self.current_node;
         self.current_node = Some(node);
@@ -474,6 +533,7 @@ impl<'a> CheckerState<'a> {
     /// leftmost-name alias probe distinguishes an imported const enum
     /// (the declaration binding reports) from a global one (the access
     /// reports).
+    #[inline(never)]
     fn check_const_enum_access(&mut self, node: NodeId, ty: TypeId) -> CheckResult<()> {
         let parent = self.parent_of(node);
         let ok = parent.is_some_and(|parent| {
@@ -579,7 +639,43 @@ impl<'a> CheckerState<'a> {
     /// tsc-span: _tsc.js:81011-81127
     ///
     /// The cancellationToken pre-check is elided (no cancellation).
+    #[inline]
     fn check_expression_worker(
+        &mut self,
+        node: NodeId,
+        check_mode: CheckMode,
+        force_tuple: bool,
+    ) -> CheckResult<TypeId> {
+        // The common arms only dispatch a call or return an intrinsic.
+        // Keep their stack frame independent of literal decoding and JSX.
+        match self.kind_of(node) {
+            SyntaxKind::Identifier => self.check_identifier(node, check_mode),
+            SyntaxKind::ThisKeyword => self.check_this_expression(node),
+            SyntaxKind::NullKeyword => Ok(self.tables.intrinsics.null_widening),
+            SyntaxKind::TrueKeyword => Ok(self.tables.intrinsics.true_fresh),
+            SyntaxKind::FalseKeyword => Ok(self.tables.intrinsics.false_fresh),
+            SyntaxKind::PropertyAccessExpression => {
+                self.check_property_access_expression(node, check_mode, /*write_only*/ false)
+            }
+            SyntaxKind::ElementAccessExpression => self.check_indexed_access(node, check_mode),
+            SyntaxKind::CallExpression => {
+                // isImportCall covers `import(...)` AND `import.defer(...)`
+                // (tsc 14150) — both route to the import-call worker so
+                // the errorType of a bare `import.defer` meta-property
+                // never leaks into untyped-call arg checking.
+                if self.is_import_call(node) {
+                    return self.check_import_call_expression(node);
+                }
+                self.check_call_expression(node, check_mode)
+            }
+            SyntaxKind::NewExpression => self.check_call_expression(node, check_mode),
+            SyntaxKind::BinaryExpression => self.check_binary_expression(node, check_mode),
+            _ => self.check_other_expression(node, check_mode, force_tuple),
+        }
+    }
+
+    #[inline(never)]
+    fn check_other_expression(
         &mut self,
         node: NodeId,
         check_mode: CheckMode,
@@ -587,11 +683,8 @@ impl<'a> CheckerState<'a> {
     ) -> CheckResult<TypeId> {
         let record = self.record_of(node);
         match record.kind {
-            SyntaxKind::Identifier => self.check_identifier(node, check_mode),
             SyntaxKind::PrivateIdentifier => self.check_private_identifier_expression(node),
-            SyntaxKind::ThisKeyword => self.check_this_expression(node),
             SyntaxKind::SuperKeyword => self.check_super_expression(node),
-            SyntaxKind::NullKeyword => Ok(self.tables.intrinsics.null_widening),
             SyntaxKind::NoSubstitutionTemplateLiteral | SyntaxKind::StringLiteral => {
                 if self.has_skip_direct_inference_flag(node) {
                     return Ok(self.tables.intrinsics.blocked_string);
@@ -622,30 +715,13 @@ impl<'a> CheckerState<'a> {
                 let literal = self.tables.get_bigint_literal_type(value);
                 Ok(self.tables.get_fresh_type_of_literal_type(literal))
             }
-            SyntaxKind::TrueKeyword => Ok(self.tables.intrinsics.true_fresh),
-            SyntaxKind::FalseKeyword => Ok(self.tables.intrinsics.false_fresh),
             SyntaxKind::TemplateExpression => self.check_template_expression(node),
             SyntaxKind::RegularExpressionLiteral => self.check_regular_expression_literal(node),
             SyntaxKind::ArrayLiteralExpression => {
                 self.check_array_literal(node, check_mode, force_tuple)
             }
             SyntaxKind::ObjectLiteralExpression => self.check_object_literal(node, check_mode),
-            SyntaxKind::PropertyAccessExpression => {
-                self.check_property_access_expression(node, check_mode, /*write_only*/ false)
-            }
             SyntaxKind::QualifiedName => self.check_qualified_name(node, check_mode),
-            SyntaxKind::ElementAccessExpression => self.check_indexed_access(node, check_mode),
-            SyntaxKind::CallExpression => {
-                // isImportCall covers `import(...)` AND `import.defer(...)`
-                // (tsc 14150) — both route to the import-call worker so
-                // the errorType of a bare `import.defer` meta-property
-                // never leaks into untyped-call arg checking.
-                if self.is_import_call(node) {
-                    return self.check_import_call_expression(node);
-                }
-                self.check_call_expression(node, check_mode)
-            }
-            SyntaxKind::NewExpression => self.check_call_expression(node, check_mode),
             SyntaxKind::TaggedTemplateExpression => {
                 self.check_tagged_template_expression(node, check_mode)
             }
@@ -671,7 +747,6 @@ impl<'a> CheckerState<'a> {
             SyntaxKind::AwaitExpression => self.check_await_expression(node),
             SyntaxKind::PrefixUnaryExpression => self.check_prefix_unary_expression(node),
             SyntaxKind::PostfixUnaryExpression => self.check_postfix_unary_expression(node),
-            SyntaxKind::BinaryExpression => self.check_binary_expression(node, check_mode),
             SyntaxKind::ConditionalExpression => {
                 self.check_conditional_expression(node, check_mode)
             }
@@ -1049,6 +1124,7 @@ impl<'a> CheckerState<'a> {
     /// (isSymbolAssignedDefinitely), the initialType ladder (72198),
     /// the auto-type arm (7034/7005), and the 2454 arm are all real
     /// below.
+    #[inline(never)]
     pub(crate) fn check_identifier(
         &mut self,
         node: NodeId,
@@ -1060,15 +1136,18 @@ impl<'a> CheckerState<'a> {
         let Some(symbol) = self.get_resolved_symbol(node)? else {
             return Ok(self.tables.intrinsics.error);
         };
-        self.check_identifier_calculate_node_check_flags(node, symbol)?;
+        self.check_identifier_flags_worker(node, symbol)?;
         if symbol == self.arguments_symbol {
             if self.is_in_property_initializer_or_class_static_block(node, true) {
                 return Ok(self.tables.intrinsics.error);
             }
             return self.arguments_symbol_type();
         }
+        // Only a non-local value alias can be marked. Test the symbol
+        // before following the use site's ancestors for the export gates.
         if symbol != self.unknown_symbol
             && self.can_collect_linked_references(node)
+            && self.is_non_local_alias(Some(symbol), SymbolFlags::VALUE)
             && self.should_mark_identifier_alias_referenced(node)
         {
             self.mark_alias_referenced(symbol, node)?;
@@ -1282,7 +1361,10 @@ impl<'a> CheckerState<'a> {
             self.get_flow_type_of_reference(node, ty, initial_type, flow_container)?
         };
         // 72203-72212: the auto-arm / 2454 else-if chain.
-        if !self.is_evolving_array_operation_target(node)? && type_is_automatic {
+        // The property test is pure and its result only matters for
+        // automatic types. An element assignment can check the index
+        // expression even when the result is unused.
+        if !self.is_evolving_array_operation_target(node, type_is_automatic)? && type_is_automatic {
             if flow_type == self.tables.intrinsics.auto || self.is_auto_array_type(flow_type) {
                 let no_implicit_any = self
                     .options
@@ -1337,6 +1419,12 @@ impl<'a> CheckerState<'a> {
         if self.is_this_in_type_query(node) {
             return Ok(());
         }
+        self.check_identifier_flags_worker(node, symbol)
+    }
+
+    /// Both flag readers have already handled the this of a type query.
+    fn check_identifier_flags_worker(&mut self, node: NodeId, symbol: SymbolId) -> CheckResult<()> {
+        debug_assert!(!self.is_this_in_type_query(node));
         if symbol == self.arguments_symbol {
             if self.is_in_property_initializer_or_class_static_block(node, true) {
                 self.error_at(
@@ -1478,10 +1566,9 @@ impl<'a> CheckerState<'a> {
     /// tsc-span: _tsc.js:14438-14440
     pub(crate) fn get_containing_function(&self, node: NodeId) -> Option<NodeId> {
         self.find_ancestor(self.parent_of(node), |state, n| {
-            if node_util::is_function_like_kind(state.kind_of(n)) {
-                Ancestor::Yes
-            } else {
-                Ancestor::No
+            match CONTAINER_KINDS[state.kind_of(n) as usize] {
+                ContainerKind::Function | ContainerKind::PossibleIife => Ancestor::Yes,
+                _ => Ancestor::No,
             }
         })
     }
@@ -1767,34 +1854,49 @@ impl<'a> CheckerState<'a> {
     /// tsc-hash: ff8e1e22dc314ecb69cd469fc7bb0ca3a9b1e4e57ccedbda833cf29744337954
     /// tsc-span: _tsc.js:71477-71479
     pub(crate) fn get_control_flow_container(&self, node: NodeId) -> Option<NodeId> {
-        let parent = self.parent_of(node)?;
+        self.cached_control_flow_container::<true>(self.parent_of(node)?)
+    }
+
+    // The answer depends only on the published ancestors, including
+    // whether a function expression or arrow is immediately invoked.
+    // Neighbouring statements often have different parents but share
+    // their first block. Probe once there, then walk the rest normally.
+    #[inline]
+    fn cached_control_flow_container<const PROBE_BLOCK: bool>(
+        &self,
+        start: NodeId,
+    ) -> Option<NodeId> {
         let slot = &self.control_flow_containers
-            [parent.index() as usize % self.control_flow_containers.len()];
+            [start.index() as usize % self.control_flow_containers.len()];
         if let Some((tag, container)) = slot.get() {
-            if tag == parent {
-                debug_assert_eq!(container, self.walk_control_flow_container(parent));
+            if tag == start {
+                debug_assert_eq!(container, self.walk_control_flow_container::<false>(start));
                 return container;
             }
         }
-        let container = self.walk_control_flow_container(parent);
-        slot.set(Some((parent, container)));
+        let container = self.walk_control_flow_container::<PROBE_BLOCK>(start);
+        slot.set(Some((start, container)));
         container
     }
 
-    fn walk_control_flow_container(&self, parent: NodeId) -> Option<NodeId> {
-        self.find_ancestor(Some(parent), |state, n| {
-            let kind = state.kind_of(n);
-            let is_container = (node_util::is_function_like_kind(kind)
-                && node_util::get_immediately_invoked_function_expression(&Published, n).is_none())
-                || kind == SyntaxKind::ModuleBlock
-                || kind == SyntaxKind::SourceFile
-                || kind == SyntaxKind::PropertyDeclaration;
-            if is_container {
-                Ancestor::Yes
-            } else {
-                Ancestor::No
+    #[inline]
+    fn walk_control_flow_container<const PROBE_BLOCK: bool>(
+        &self,
+        mut node: NodeId,
+    ) -> Option<NodeId> {
+        loop {
+            match CONTAINER_KINDS[self.kind_of(node) as usize] {
+                ContainerKind::Block if PROBE_BLOCK => {
+                    return self.cached_control_flow_container::<false>(node);
+                }
+                ContainerKind::Neither | ContainerKind::Block => {}
+                ContainerKind::PossibleIife
+                    if node_util::get_immediately_invoked_function_expression(&Published, node)
+                        .is_some() => {}
+                _ => return Some(node),
             }
-        })
+            node = self.parent_of(node)?;
+        }
     }
 
     /// tsc-port: isMutableLocalVariableDeclaration @6.0.3

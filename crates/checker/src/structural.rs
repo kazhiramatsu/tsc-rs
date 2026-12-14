@@ -4793,12 +4793,7 @@ impl<'a> CheckerState<'a> {
         this_argument: TypeId,
     ) -> CheckResult<TypeId> {
         if ty == this_argument {
-            if let Some(result) = self
-                .links
-                .type_cold()
-                .intersection_apparent_type
-                .resolved(ty)
-            {
+            if let Some(result) = self.links.intersection_apparent_type(ty) {
                 return Ok(result);
             }
             let result = self.get_type_with_this_argument(
@@ -4936,11 +4931,7 @@ impl<'a> CheckerState<'a> {
             .links
             .read_ty(ty, |links| links.resolved_members.resolved())
         {
-            match self
-                .members_of(members)
-                .members
-                .get_hashed(&self.binder, key)
-            {
+            match self.lookup_member(members, key) {
                 None if skip_augment => return Ok(None),
                 None => return self.resolved_property_fallback(ty, members, key),
                 hit => hit,
@@ -5035,17 +5026,19 @@ impl<'a> CheckerState<'a> {
     /// Whether `name` reaches the type of a module only through an
     /// `export type * from` (the module's typeOnlyExportStarMap has it).
     fn hidden_by_type_only_export_star(&self, ty: TypeId, name: EscapedName) -> bool {
-        self.tables.type_of(ty).symbol.is_some_and(|module_symbol| {
-            self.symbol_flags(module_symbol)
-                .intersects(SymbolFlags::VALUE_MODULE)
-                && self
-                    .links
-                    .symbol_cold()
-                    .type_only_export_star_map
-                    .get(module_symbol)
-                    .as_ref()
-                    .is_some_and(|map| map.contains_key(&NameKey::name(name)))
-        })
+        // Most programs never publish a type-only star. Check the live
+        // table before following the type to its module symbol. Resolving
+        // exports and merging augmentations can both change this table.
+        let maps = &self.links.symbol_cold().type_only_export_star_map;
+        !maps.is_empty()
+            && self.tables.type_of(ty).symbol.is_some_and(|module_symbol| {
+                self.symbol_flags(module_symbol)
+                    .intersects(SymbolFlags::VALUE_MODULE)
+                    && maps
+                        .get(module_symbol)
+                        .as_ref()
+                        .is_some_and(|map| map.contains_key(&NameKey::name(name)))
+            })
     }
 
     /// tsc-port: symbolIsValue @6.0.3
@@ -5202,12 +5195,12 @@ impl<'a> CheckerState<'a> {
 
         Some(ResolvedPropertySource {
             members,
-            epoch: self.links.members_reset_epoch,
+            epoch: self.links.members_change_epoch,
         })
     }
 
     /// The same value-member and global-fallback rules as getPropertyOfType.
-    /// Reentrant relations can retract members, so a retained table needs its epoch check.
+    /// Reentrant relations can replace or retract a retained table.
     fn get_resolved_property(
         &mut self,
         source: Option<ResolvedPropertySource>,
@@ -5215,19 +5208,15 @@ impl<'a> CheckerState<'a> {
         name: EscapedName,
     ) -> CheckResult<Option<SymbolId>> {
         if let Some(source) = source.filter(|source| {
-            source.epoch == self.links.members_reset_epoch
-                && self.members_resolving == 0
-                && self
-                    .links
-                    .read_ty(ty, |links| links.resolved_members.resolved())
-                    == Some(source.members)
+            source.epoch == self.links.members_change_epoch && self.members_resolving == 0
         }) {
+            debug_assert_eq!(
+                self.links
+                    .read_ty(ty, |links| links.resolved_members.resolved()),
+                Some(source.members)
+            );
             let key = HashedName::new(name);
-            match self
-                .members_of(source.members)
-                .members
-                .get_hashed(&self.binder, key)
-            {
+            match self.lookup_member(source.members, key) {
                 Some(symbol) if self.symbol_flags(symbol).intersects(SymbolFlags::VALUE) => {
                     return Ok(Some(symbol));
                 }
@@ -5488,67 +5477,70 @@ impl<'a> CheckerState<'a> {
     /// tsgo marks the intersection computed before it looks at the
     /// properties, so a query that comes back to the intersection while
     /// they resolve sees it unreduced; tsc 6.0 wrote both flags afterwards.
-    /// The common case — neither a union nor an intersection — answers
-    /// inline; the worker keeps the rest out of every caller (tsrs: an
-    /// early-return entry saves the worker's register saves per call).
+    /// Only unions containing intersections and unvisited intersections
+    /// need the recursive workers. A computed verdict is in the header,
+    /// including while the intersection's properties are being resolved.
     #[inline]
     pub fn get_reduced_type(&mut self, ty: TypeId) -> CheckResult<TypeId> {
-        if !self
-            .tables
-            .flags_of(ty)
-            .intersects(TypeFlags::UNION_OR_INTERSECTION)
-        {
+        let header = self.tables.type_of(ty);
+        if !header.flags.intersects(TypeFlags::UNION_OR_INTERSECTION) {
             return Ok(ty);
         }
-        self.get_reduced_type_worker(ty)
+        if header.flags.intersects(TypeFlags::UNION)
+            && header
+                .object_flags
+                .intersects(ObjectFlags::CONTAINS_INTERSECTIONS)
+        {
+            return self.reduce_union_containing_intersections(ty);
+        }
+        if header.flags.intersects(TypeFlags::INTERSECTION) {
+            if !header
+                .object_flags
+                .intersects(ObjectFlags::IS_NEVER_INTERSECTION_COMPUTED)
+            {
+                return self.compute_never_intersection(ty);
+            }
+            return Ok(self.reduced_intersection(ty));
+        }
+        Ok(ty)
+    }
+
+    #[inline]
+    fn reduced_intersection(&self, ty: TypeId) -> TypeId {
+        if self
+            .tables
+            .object_flags_of(ty)
+            .intersects(ObjectFlags::IS_NEVER_INTERSECTION)
+        {
+            self.tables.intrinsics.never
+        } else {
+            ty
+        }
     }
 
     #[inline(never)]
-    fn get_reduced_type_worker(&mut self, ty: TypeId) -> CheckResult<TypeId> {
-        let flags = self.tables.flags_of(ty);
-        if flags.intersects(TypeFlags::UNION)
-            && self
-                .tables
-                .object_flags_of(ty)
-                .intersects(ObjectFlags::CONTAINS_INTERSECTIONS)
+    fn reduce_union_containing_intersections(&mut self, ty: TypeId) -> CheckResult<TypeId> {
+        if let Some(cached) = self.links.type_cold().resolved_reduced_type.resolved(ty) {
+            return Ok(cached);
+        }
+        let reduced = self.get_reduced_union_type(ty)?;
+        self.links.set_type_resolved_reduced_type(ty, reduced);
+        Ok(reduced)
+    }
+
+    #[inline(never)]
+    fn compute_never_intersection(&mut self, ty: TypeId) -> CheckResult<TypeId> {
+        self.add_object_flags(ty, ObjectFlags::IS_NEVER_INTERSECTION_COMPUTED);
+        let TypeData::Intersection { types } = self.tables.type_of(ty).data else {
+            unreachable!("intersection flag implies intersection data");
+        };
+        let types = self.tables.list_copy(types);
+        if !self.is_mapping_of_same_object_type(&types)?
+            && self.some_property_reduces_to_never(ty, &types)?
         {
-            if let Some(cached) = self.links.type_cold().resolved_reduced_type.resolved(ty) {
-                return Ok(cached);
-            }
-            let reduced = self.get_reduced_union_type(ty)?;
-            self.links.set_type_resolved_reduced_type(ty, reduced);
-            return Ok(reduced);
+            self.add_object_flags(ty, ObjectFlags::IS_NEVER_INTERSECTION);
         }
-        if flags.intersects(TypeFlags::INTERSECTION) {
-            if !self
-                .tables
-                .object_flags_of(ty)
-                .intersects(ObjectFlags::IS_NEVER_INTERSECTION_COMPUTED)
-            {
-                self.add_object_flags(ty, ObjectFlags::IS_NEVER_INTERSECTION_COMPUTED);
-                let TypeData::Intersection { types } = self.tables.type_of(ty).data else {
-                    unreachable!("intersection flag implies intersection data");
-                };
-                let types = self.tables.list_copy(types);
-                if !self.is_mapping_of_same_object_type(&types)?
-                    && self.some_property_reduces_to_never(ty, &types)?
-                {
-                    self.add_object_flags(ty, ObjectFlags::IS_NEVER_INTERSECTION);
-                }
-            }
-            return Ok(
-                if self
-                    .tables
-                    .object_flags_of(ty)
-                    .intersects(ObjectFlags::IS_NEVER_INTERSECTION)
-                {
-                    self.tables.intrinsics.never
-                } else {
-                    ty
-                },
-            );
-        }
-        Ok(ty)
+        Ok(self.reduced_intersection(ty))
     }
 
     fn add_object_flags(&mut self, ty: TypeId, flags: ObjectFlags) {
@@ -5777,20 +5769,17 @@ impl<'a> CheckerState<'a> {
         }
         let property = self.create_union_or_intersection_property(ty, name, skip)?;
         if let Some(property) = property {
-            self.links.set_union_property(key, property);
-            // tsgo getUnionOrIntersectionProperty (checker.go:21849-21856): a
-            // property made without the Object / Function augmentation also
-            // answers the augmented look-up, unless it is partial or that
-            // look-up already has its answer. The two look-ups then share one
-            // symbol instead of making the same property twice.
-            let augmented = (ty, name, false);
+            // Only a complete property made without Object / Function
+            // augmentation can answer both lookups (checker.go:21849-21856).
             if skip
                 && !self
                     .get_check_flags(property)
                     .intersects(CheckFlags::PARTIAL)
-                && self.links.union_property(&augmented).is_none()
             {
-                self.links.set_union_property(augmented, property);
+                self.links
+                    .set_complete_plain_union_property(ty, name, property);
+            } else {
+                self.links.set_union_property(key, property);
             }
         }
         Ok(property)
@@ -6547,7 +6536,7 @@ impl<'a> CheckerState<'a> {
             return self.compute_declaration_modifier_flags_from_symbol(symbol, is_write);
         }
         let slot = &self.declaration_modifier_front
-            [(Self::not_deprecated_slot(raw) << 1) | usize::from(is_write)];
+            [(Self::symbol_front_slot(raw) << 1) | usize::from(is_write)];
         let (key, kept) = slot.get();
         if key == raw + 1 {
             return ModifierFlags::from_bits(kept);
@@ -6805,7 +6794,8 @@ impl<'a> CheckerState<'a> {
         let properties = self.get_properties_of_type(target)?;
         let source_members = self.resolved_property_source(source);
         for target_prop in properties {
-            let flags = self.symbol_flags(target_prop);
+            let target_record = self.binder.symbol(target_prop);
+            let flags = target_record.flags;
             if require_optional_properties
                 || !(flags.intersects(SymbolFlags::OPTIONAL)
                     || self
@@ -6817,7 +6807,7 @@ impl<'a> CheckerState<'a> {
                 if self.is_static_private_identifier_property(target_prop) {
                     continue;
                 }
-                let name = self.binder.symbol(target_prop).escaped_name;
+                let name = target_record.escaped_name;
                 match self.get_resolved_property(source_members, source, name)? {
                     None => return Ok(Some(target_prop)),
                     Some(source_prop) if match_discriminant_properties => {

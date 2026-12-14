@@ -31,6 +31,24 @@ enum NameNotFoundMessage {
     ForName(NodeId),
 }
 
+/// One raw lookup into the bound document's immutable locals. Meaning,
+/// merging, alias resolution and spelling all run outside this table.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalProbe {
+    // The scope position is nonzero, so zero is never a live key.
+    key: u64,
+    symbol: Option<SymbolId>,
+}
+
+impl LocalProbe {
+    pub(crate) const EMPTY: Self = Self {
+        key: 0,
+        symbol: None,
+    };
+}
+
+pub(crate) const LOCAL_PROBES: usize = 512;
+
 /// Own only what lookup needs before mutably borrowing the checker to resolve
 /// aliases. Normal lookups copy one candidate; spelling keeps the original
 /// table snapshot so alias resolution cannot change its candidate order.
@@ -55,17 +73,6 @@ impl LookupInput {
     fn snapshot(table: Option<&SymbolTable>) -> Self {
         Self::Snapshot(table.cloned().unwrap_or_default())
     }
-}
-
-/// lookup_probe's outcome: the suggestion snapshot defers the &mut
-/// spelling pass so binder-borrowed tables drop their borrow first.
-enum LookupProbe {
-    Found(SymbolId),
-    Miss,
-    Suggest {
-        values: Vec<SymbolId>,
-        capitalized_primitives: Vec<&'static str>,
-    },
 }
 
 impl<'a> CheckerState<'a> {
@@ -121,6 +128,57 @@ impl<'a> CheckerState<'a> {
         Ok(None)
     }
 
+    /// A scope can be probed from many different name walks. A bound
+    /// document's locals, including negative entries, are final before
+    /// the checker is created. Only the exact (scope, name) can hit. An
+    /// eviction just repeats a table read and a new checker starts empty.
+    #[inline]
+    fn lookup_local(
+        &mut self,
+        scope: NodeId,
+        name: EscapedName,
+        meaning: SymbolFlags,
+        suggestion: bool,
+        walk: &mut crate::program::WalkLocals<'a>,
+    ) -> CheckResult<Option<SymbolId>> {
+        if !tsc_binder::published_has_locals(scope) {
+            debug_assert!(self.binder.locals_of(scope).is_none());
+            return Ok(None);
+        }
+        if suggestion {
+            let table = self
+                .binder
+                .locals_of_in_walk(scope, &mut self.local_scopes, walk);
+            let input = LookupInput::snapshot(table);
+            return self.lookup_probe(input, name, meaning, false);
+        }
+        let key = (u64::from(scope.position()) << 32) | u64::from(name.index());
+        let hash = scope.index().wrapping_mul(0x9e37_79b9) ^ name.index();
+        let slot = &mut self.local_probes[hash as usize % LOCAL_PROBES];
+        let symbol = if slot.key == key {
+            debug_assert_eq!(
+                slot.symbol,
+                self.binder
+                    .locals_of(scope)
+                    .and_then(|locals| locals.get(name))
+                    .copied()
+            );
+            slot.symbol
+        } else {
+            let symbol = self
+                .binder
+                .locals_of_in_walk(scope, &mut self.local_scopes, walk)
+                .and_then(|table| table.get(name))
+                .copied();
+            *slot = LocalProbe { key, symbol };
+            symbol
+        };
+        match symbol {
+            Some(symbol) => self.get_symbol_with_meaning(symbol, meaning),
+            None => Ok(None),
+        }
+    }
+
     /// Resolve the copied candidate or, in suggestion mode, probe the
     /// original table snapshot for an exact match and spelling candidates.
     /// tsc getSuggestionForSymbolNameLookup (75522-75535) — the
@@ -132,18 +190,14 @@ impl<'a> CheckerState<'a> {
         name: EscapedName,
         meaning: SymbolFlags,
         is_globals: bool,
-    ) -> CheckResult<LookupProbe> {
-        let table = match input {
-            LookupInput::Symbol(symbol) => {
-                let found = match symbol {
-                    Some(symbol) => self.get_symbol_with_meaning(symbol, meaning)?,
-                    None => None,
-                };
-                return Ok(found.map_or(LookupProbe::Miss, LookupProbe::Found));
+    ) -> CheckResult<Option<SymbolId>> {
+        match input {
+            LookupInput::Symbol(Some(symbol)) => self.get_symbol_with_meaning(symbol, meaning),
+            LookupInput::Symbol(None) => Ok(None),
+            LookupInput::Snapshot(table) => {
+                self.lookup_suggestion(table, name, meaning, is_globals)
             }
-            LookupInput::Snapshot(table) => table,
-        };
-        self.lookup_suggestion(table, name, meaning, is_globals)
+        }
     }
 
     #[cold]
@@ -154,9 +208,9 @@ impl<'a> CheckerState<'a> {
         name: EscapedName,
         meaning: SymbolFlags,
         is_globals: bool,
-    ) -> CheckResult<LookupProbe> {
+    ) -> CheckResult<Option<SymbolId>> {
         if let Some(found) = self.get_symbol_in_table(&table, name, meaning)? {
-            return Ok(LookupProbe::Found(found));
+            return Ok(Some(found));
         }
         let capitalized_primitives: Vec<&'static str> = if is_globals {
             ["string", "number", "boolean", "object", "bigint", "symbol"]
@@ -172,31 +226,16 @@ impl<'a> CheckerState<'a> {
         } else {
             Vec::new()
         };
-        Ok(LookupProbe::Suggest {
-            values: table.values().copied().collect(),
-            capitalized_primitives,
-        })
+        // The table is an owned snapshot. Finish spelling here, keeping
+        // the candidate vectors out of the ordinary name lookup result.
+        let values = table.values().copied().collect();
+        drop(table);
+        Ok(self.finish_suggestion(values, capitalized_primitives, name, meaning))
     }
 
     /// The suggestion half (&mut self): synthetic lowercase-primitive
     /// TypeAlias candidates PREPEND (concatenate order), then the
     /// spelling core over the table values in insertion order.
-    fn finish_lookup(
-        &mut self,
-        probe: LookupProbe,
-        name: EscapedName,
-        meaning: SymbolFlags,
-    ) -> Option<SymbolId> {
-        match probe {
-            LookupProbe::Found(found) => Some(found),
-            LookupProbe::Miss => None,
-            LookupProbe::Suggest {
-                values,
-                capitalized_primitives,
-            } => self.finish_suggestion(values, capitalized_primitives, name, meaning),
-        }
-    }
-
     #[cold]
     #[inline(never)]
     fn finish_suggestion(
@@ -326,14 +365,17 @@ impl<'a> CheckerState<'a> {
         let mut property_with_invalid_initializer: Option<NodeId> = None;
         let mut associated_declaration_for_containing_initializer: Option<NodeId> = None;
         let mut within_deferred_context = false;
-        let mut name_is_const = None;
         // The file of the walk's scopes, found at the first that has locals.
         let mut walk_locals = crate::program::WalkLocals::default();
 
         'walk: while let Some(loc) = location {
-            // tsrs H4.6: these kinds have no locals or resolver switch arm,
-            // are never deferred/self-reference contexts or const assertions.
-            if is_pass_through_scope_kind(self.kind_of(loc)) {
+            // These scopes have no resolver switch arm, deferred context,
+            // self-reference or const assertion. Blocks also pass through
+            // when the binder has not published any locals for them.
+            let kind = self.kind_of(loc);
+            if PASS_THROUGH_SCOPE_KINDS[kind as usize]
+                || (kind == SyntaxKind::Block && !tsc_binder::published_has_locals(loc))
+            {
                 debug_assert!(self.binder.locals_of(loc).is_none());
                 last_location = Some(loc);
                 location = self.parent_of(loc);
@@ -342,14 +384,18 @@ impl<'a> CheckerState<'a> {
             // The first location of a walk from a token, which is none of
             // the nodes the checks below compare the last location with.
             let after_token = from_token && last_location.is_none();
-            // Keep the first name lookup at the first non-pass-through scope.
-            if *name_is_const.get_or_insert_with(|| name == tsc_types::known_name!("const"))
+            // Only the two assertion expressions can stop a lookup of
+            // the name "const". Other scopes need no name comparison.
+            if matches!(
+                kind,
+                SyntaxKind::AsExpression | SyntaxKind::TypeAssertionExpression
+            ) && name == tsc_types::known_name!("const")
                 && self.is_const_assertion(loc)
             {
                 return Ok(None);
             }
             if matches!(
-                self.kind_of(loc),
+                kind,
                 SyntaxKind::ModuleDeclaration | SyntaxKind::EnumDeclaration
             ) && last_location.is_some()
                 && self.name_of_node(loc) == last_location
@@ -358,106 +404,104 @@ impl<'a> CheckerState<'a> {
                 location = self.parent_of(loc);
                 continue;
             }
-            let loc_is_global_source_file = self.kind_of(loc) == SyntaxKind::SourceFile
+            let loc_is_global_source_file = kind == SyntaxKind::SourceFile
                 && !self.binder.is_external_or_common_js_module_of_node(loc);
             if !loc_is_global_source_file {
-                if let Some(locals) = self.binder.locals_of_in_walk(loc, &mut walk_locals) {
-                    let input = LookupInput::new(Some(locals), name, suggestion);
-                    let probe = self.lookup_probe(input, name, meaning, false)?;
-                    if let Some(found) = self.finish_lookup(probe, name, meaning) {
-                        let mut use_result = true;
-                        let result_flags = self.binder.symbol(found).flags;
-                        if self.is_module_attributes_scope(loc, last_location) {
-                            use_result = false;
-                        } else if is_function_like_kind(self.kind_of(loc))
-                            && (after_token
-                                || last_location.is_some()
-                                    && last_location != body_of(&tsc_syntax::Published, loc))
+                if let Some(found) =
+                    self.lookup_local(loc, name, meaning, suggestion, &mut walk_locals)?
+                {
+                    let mut use_result = true;
+                    let result_flags = self.binder.symbol(found).flags;
+                    if self.is_module_attributes_scope(loc, last_location) {
+                        use_result = false;
+                    } else if is_function_like_kind(kind)
+                        && (after_token
+                            || last_location.is_some()
+                                && last_location != body_of(&tsc_syntax::Published, loc))
+                    {
+                        // Type parameters of a function are in scope
+                        // only in the return type and parameter list
+                        // (Synthesized fake scopes are a services
+                        // construct — no synthesized nodes exist).
+                        if meaning.intersects(result_flags)
+                            && (meaning & result_flags).intersects(SymbolFlags::TYPE)
+                            && last_location
+                                .is_none_or(|last| self.kind_of(last) != SyntaxKind::JSDoc)
                         {
-                            // Type parameters of a function are in scope
-                            // only in the return type and parameter list
-                            // (Synthesized fake scopes are a services
-                            // construct — no synthesized nodes exist).
-                            if meaning.intersects(result_flags)
-                                && (meaning & result_flags).intersects(SymbolFlags::TYPE)
-                                && last_location
-                                    .is_none_or(|last| self.kind_of(last) != SyntaxKind::JSDoc)
-                            {
-                                // A reparsed JavaScript `@template` type
-                                // parameter is a child of the function in
-                                // tsgo, like a written one.
-                                use_result = if result_flags.intersects(SymbolFlags::TYPE_PARAMETER)
-                                {
-                                    (last_location.is_some()
-                                        && last_location == self.type_annotation_of(loc))
-                                        || last_location.is_some_and(|l| {
-                                            matches!(
-                                                self.kind_of(l),
-                                                SyntaxKind::Parameter
-                                                    | SyntaxKind::JSDocParameterTag
-                                                    | SyntaxKind::JSDocReturnTag
-                                                    | SyntaxKind::JSDocTemplateTag
-                                                    | SyntaxKind::TypeParameter
-                                            )
-                                        })
-                                } else {
-                                    false
-                                };
-                            }
-                            if (meaning & result_flags).intersects(SymbolFlags::VARIABLE) {
-                                if self.use_outer_variable_scope_in_parameter(
-                                    found,
-                                    loc,
-                                    last_location,
-                                ) {
-                                    use_result = false;
-                                } else if result_flags
-                                    .intersects(SymbolFlags::FUNCTION_SCOPED_VARIABLE)
-                                {
-                                    // A hosted `@param` type is reparsed into
-                                    // the parameter in tsgo, a hosted `@returns`
-                                    // type into the return type annotation (the
-                                    // parameter a `name is T` predicate names).
-                                    use_result = last_location.is_some_and(|l| {
+                            // A reparsed JavaScript `@template` type
+                            // parameter is a child of the function in
+                            // tsgo, like a written one.
+                            use_result = if result_flags.intersects(SymbolFlags::TYPE_PARAMETER) {
+                                (last_location.is_some()
+                                    && last_location == self.type_annotation_of(loc))
+                                    || last_location.is_some_and(|l| {
                                         matches!(
                                             self.kind_of(l),
-                                            SyntaxKind::Parameter | SyntaxKind::JSDocParameterTag
+                                            SyntaxKind::Parameter
+                                                | SyntaxKind::JSDocParameterTag
+                                                | SyntaxKind::JSDocReturnTag
+                                                | SyntaxKind::JSDocTemplateTag
+                                                | SyntaxKind::TypeParameter
                                         )
-                                    }) || (last_location.is_some()
-                                        && (last_location == self.type_annotation_of(loc)
-                                            || last_location.is_some_and(|l| {
-                                                self.kind_of(l) == SyntaxKind::JSDocReturnTag
-                                            }))
-                                        && self
-                                            .binder
-                                            .symbol(found)
-                                            .value_declaration
-                                            .is_some_and(|d| {
-                                                self.find_ancestor_of_kind(d, SyntaxKind::Parameter)
-                                                    .is_some()
-                                            }));
-                                }
-                            }
-                        } else if self.kind_of(loc) == SyntaxKind::ConditionalType {
-                            // Type parameters declared in an infer are
-                            // in scope in the TRUE branch only.
-                            let Some(data) = self.record_of(loc).as_conditional_type() else {
-                                unreachable!("ConditionalType kind implies payload");
+                                    })
+                            } else {
+                                false
                             };
-                            use_result = last_location == data.true_type;
                         }
-                        if use_result {
-                            result = Some(found);
-                            break 'walk;
+                        if (meaning & result_flags).intersects(SymbolFlags::VARIABLE) {
+                            if self.use_outer_variable_scope_in_parameter(found, loc, last_location)
+                            {
+                                use_result = false;
+                            } else if result_flags.intersects(SymbolFlags::FUNCTION_SCOPED_VARIABLE)
+                            {
+                                // A hosted `@param` type is reparsed into
+                                // the parameter in tsgo, a hosted `@returns`
+                                // type into the return type annotation (the
+                                // parameter a `name is T` predicate names).
+                                use_result = last_location.is_some_and(|l| {
+                                    matches!(
+                                        self.kind_of(l),
+                                        SyntaxKind::Parameter | SyntaxKind::JSDocParameterTag
+                                    )
+                                }) || (last_location.is_some()
+                                    && (last_location == self.type_annotation_of(loc)
+                                        || last_location.is_some_and(|l| {
+                                            self.kind_of(l) == SyntaxKind::JSDocReturnTag
+                                        }))
+                                    && self.binder.symbol(found).value_declaration.is_some_and(
+                                        |d| {
+                                            self.find_ancestor_of_kind(d, SyntaxKind::Parameter)
+                                                .is_some()
+                                        },
+                                    ));
+                            }
                         }
+                    } else if kind == SyntaxKind::ConditionalType {
+                        // Type parameters declared in an infer are
+                        // in scope in the TRUE branch only.
+                        let Some(data) = self.record_of(loc).as_conditional_type() else {
+                            unreachable!("ConditionalType kind implies payload");
+                        };
+                        use_result = last_location == data.true_type;
+                    }
+                    if use_result {
+                        result = Some(found);
+                        break 'walk;
                     }
                 }
             }
+            // A block can have locals. After that probe it has no further
+            // scope, deferred-context, or self-reference effects.
+            if kind == SyntaxKind::Block {
+                last_location = Some(loc);
+                location = self.parent_of(loc);
+                continue;
+            }
             within_deferred_context =
-                within_deferred_context || self.get_is_deferred_context(loc, last_location);
-            match self.kind_of(loc) {
+                within_deferred_context || self.get_is_deferred_context(loc, kind, last_location);
+            match kind {
                 SyntaxKind::SourceFile | SyntaxKind::ModuleDeclaration => {
-                    let is_source_file = self.kind_of(loc) == SyntaxKind::SourceFile;
+                    let is_source_file = kind == SyntaxKind::SourceFile;
                     if (is_source_file && loc_is_global_source_file)
                         || (!is_source_file && self.is_module_attributes_scope(loc, last_location))
                     {
@@ -473,7 +517,7 @@ impl<'a> CheckerState<'a> {
                         let module_exports =
                             module_symbol.map(|s| &**self.binder.symbol(s).exports());
                         if is_source_file
-                            || (self.kind_of(loc) == SyntaxKind::ModuleDeclaration
+                            || (kind == SyntaxKind::ModuleDeclaration
                                 && self.node_flags(loc) & NodeFlags::AMBIENT.bits() != 0
                                 && !node_util::is_global_scope_augmentation(&Published, loc))
                         {
@@ -518,6 +562,7 @@ impl<'a> CheckerState<'a> {
                                         &mut last_location,
                                         &mut last_self_reference_location,
                                         loc,
+                                        kind,
                                     );
                                     continue 'walk;
                                 }
@@ -526,8 +571,7 @@ impl<'a> CheckerState<'a> {
                         if name != tsc_types::InternalSymbolName::DEFAULT {
                             let masked = meaning & SymbolFlags::MODULE_MEMBER;
                             let input = LookupInput::new(module_exports, name, suggestion);
-                            let probe = self.lookup_probe(input, name, masked, false)?;
-                            if let Some(found) = self.finish_lookup(probe, name, masked) {
+                            if let Some(found) = self.lookup_probe(input, name, masked, false)? {
                                 let is_cjs = is_source_file
                                     && self
                                         .binder
@@ -558,8 +602,7 @@ impl<'a> CheckerState<'a> {
                         .map(|s| &**self.binder.symbol(s).exports());
                     let masked = meaning & SymbolFlags::ENUM_MEMBER;
                     let input = LookupInput::new(exports, name, suggestion);
-                    let probe = self.lookup_probe(input, name, masked, false)?;
-                    if let Some(found) = self.finish_lookup(probe, name, masked) {
+                    if let Some(found) = self.lookup_probe(input, name, masked, false)? {
                         if name_not_found_message.is_some()
                             && (self.options.isolated_modules == Some(true)
                                 || self.options.verbatim_module_syntax == Some(true))
@@ -602,8 +645,7 @@ impl<'a> CheckerState<'a> {
                                     let input =
                                         LookupInput::new(Some(ctor_locals), name, suggestion);
                                     let masked = meaning & SymbolFlags::VALUE;
-                                    let probe = self.lookup_probe(input, name, masked, false)?;
-                                    if self.finish_lookup(probe, name, masked).is_some() {
+                                    if self.lookup_probe(input, name, masked, false)?.is_some() {
                                         property_with_invalid_initializer = Some(loc);
                                     }
                                 }
@@ -624,8 +666,7 @@ impl<'a> CheckerState<'a> {
                         .map(|s| &**self.binder.symbol(s).members());
                     let masked = meaning & SymbolFlags::TYPE;
                     let input = LookupInput::new(members, name, suggestion);
-                    let probe = self.lookup_probe(input, name, masked, false)?;
-                    if let Some(found) = self.finish_lookup(probe, name, masked) {
+                    if let Some(found) = self.lookup_probe(input, name, masked, false)? {
                         if self.is_type_parameter_symbol_declared_in_container(found, loc) {
                             if last_location.is_some_and(|l| self.is_static_node(l)) {
                                 if name_not_found_message.is_some() {
@@ -641,8 +682,7 @@ impl<'a> CheckerState<'a> {
                             break 'walk;
                         }
                     }
-                    if self.kind_of(loc) == SyntaxKind::ClassExpression
-                        && meaning.intersects(SymbolFlags::CLASS)
+                    if kind == SyntaxKind::ClassExpression && meaning.intersects(SymbolFlags::CLASS)
                     {
                         let Some(data) = self.record_of(loc).as_class_expression() else {
                             unreachable!("ClassExpression kind implies payload");
@@ -682,8 +722,7 @@ impl<'a> CheckerState<'a> {
                                     .map(|s| &**self.binder.symbol(s).members());
                                 let masked = meaning & SymbolFlags::TYPE;
                                 let input = LookupInput::new(members, name, suggestion);
-                                let probe = self.lookup_probe(input, name, masked, false)?;
-                                if self.finish_lookup(probe, name, masked).is_some() {
+                                if self.lookup_probe(input, name, masked, false)?.is_some() {
                                     if name_not_found_message.is_some() {
                                         self.error_at(
                                             original_location,
@@ -716,8 +755,7 @@ impl<'a> CheckerState<'a> {
                                 .map(|s| &**self.binder.symbol(s).members());
                             let masked = meaning & SymbolFlags::TYPE;
                             let input = LookupInput::new(members, name, suggestion);
-                            let probe = self.lookup_probe(input, name, masked, false)?;
-                            if self.finish_lookup(probe, name, masked).is_some() {
+                            if self.lookup_probe(input, name, masked, false)?.is_some() {
                                 if name_not_found_message.is_some() {
                                     self.error_at(
                                         original_location,
@@ -783,6 +821,7 @@ impl<'a> CheckerState<'a> {
                         &mut last_location,
                         &mut last_self_reference_location,
                         hop,
+                        self.kind_of(hop),
                     );
                     continue 'walk;
                 }
@@ -812,8 +851,7 @@ impl<'a> CheckerState<'a> {
                             .map(|s| &**self.binder.symbol(s).exports());
                         let masked = meaning & SymbolFlags::MODULE_MEMBER;
                         let input = LookupInput::new(exports, name, suggestion);
-                        let probe = self.lookup_probe(input, name, masked, false)?;
-                        if let Some(found) = self.finish_lookup(probe, name, masked) {
+                        if let Some(found) = self.lookup_probe(input, name, masked, false)? {
                             result = Some(found);
                             break 'walk;
                         }
@@ -827,6 +865,7 @@ impl<'a> CheckerState<'a> {
                             &mut last_location,
                             &mut last_self_reference_location,
                             hop,
+                            self.kind_of(hop),
                         );
                         continue 'walk;
                     }
@@ -900,6 +939,7 @@ impl<'a> CheckerState<'a> {
                                 &mut last_location,
                                 &mut last_self_reference_location,
                                 hop,
+                                self.kind_of(hop),
                             );
                             continue 'walk;
                         }
@@ -907,8 +947,12 @@ impl<'a> CheckerState<'a> {
                 }
                 _ => {}
             }
-            location =
-                self.advance_walk(&mut last_location, &mut last_self_reference_location, loc);
+            location = self.advance_walk(
+                &mut last_location,
+                &mut last_self_reference_location,
+                loc,
+                kind,
+            );
         }
 
         // tsc 19767-19769: `result.isReferenced |= meaning` for uses
@@ -930,8 +974,7 @@ impl<'a> CheckerState<'a> {
         // the file symbol.
         if result.is_none() && !exclude_globals {
             let input = LookupInput::new(Some(&*self.globals), name, suggestion);
-            let probe = self.lookup_probe(input, name, meaning, true)?;
-            result = self.finish_lookup(probe, name, meaning);
+            result = self.lookup_probe(input, name, meaning, true)?;
         }
         // tsgo binder/nameresolver.go:330-336: in a JavaScript file the
         // callee `require` of a require call resolves to the synthetic
@@ -1000,13 +1043,14 @@ impl<'a> CheckerState<'a> {
         last_location: &mut Option<NodeId>,
         last_self_reference_location: &mut Option<NodeId>,
         loc: NodeId,
+        kind: SyntaxKind,
     ) -> Option<NodeId> {
         let previous = *last_location;
-        if self.is_self_reference_location(loc, previous) {
+        if self.is_self_reference_location(loc, kind, previous) {
             *last_self_reference_location = Some(loc);
         }
         *last_location = Some(loc);
-        match self.kind_of(loc) {
+        match kind {
             SyntaxKind::JSDocTemplateTag
             | SyntaxKind::JSDocParameterTag
             | SyntaxKind::JSDocReturnTag
@@ -1204,8 +1248,12 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getIsDeferredContext @6.0.3
     /// tsc-hash: 27070614d3f5101b64a27b7dd0c8bb6afbf88e06259b35113ab9adf642d2b5f7
     /// tsc-span: _tsc.js:19850-19861
-    fn get_is_deferred_context(&self, location: NodeId, last_location: Option<NodeId>) -> bool {
-        let kind = self.kind_of(location);
+    fn get_is_deferred_context(
+        &self,
+        location: NodeId,
+        kind: SyntaxKind,
+        last_location: Option<NodeId>,
+    ) -> bool {
         if kind != SyntaxKind::ArrowFunction && kind != SyntaxKind::FunctionExpression {
             return kind == SyntaxKind::TypeQuery
                 || (is_function_like_declaration_kind(kind)
@@ -1227,8 +1275,13 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: isSelfReferenceLocation @6.0.3
     /// tsc-hash: 5ad18c433fa49d3ac4b297f5e4590e8e7914461403f401572284d9a9c8e79ded
     /// tsc-span: _tsc.js:19862-19876
-    fn is_self_reference_location(&self, node: NodeId, last_location: Option<NodeId>) -> bool {
-        match self.kind_of(node) {
+    fn is_self_reference_location(
+        &self,
+        node: NodeId,
+        kind: SyntaxKind,
+        last_location: Option<NodeId>,
+    ) -> bool {
+        match kind {
             SyntaxKind::Parameter => {
                 last_location.is_some() && last_location == self.name_of_node(node)
             }
@@ -3356,9 +3409,21 @@ fn is_es2015_or_later_constructor_name(name: JsStr<'_>) -> bool {
 #[path = "../tests/unit/resolve/tests.rs"]
 mod tests;
 
+// Compile the sparse set into one test for every step of the scope walk.
+const PASS_THROUGH_SCOPE_KINDS: [bool; SyntaxKind::Count as usize + 1] = {
+    let mut kinds = [false; SyntaxKind::Count as usize + 1];
+    let mut i = 0;
+    while i < kinds.len() {
+        if let Some(kind) = SyntaxKind::from_u16(i as u16) {
+            kinds[i] = is_pass_through_scope_kind(kind);
+        }
+        i += 1;
+    }
+    kinds
+};
+
 /// tsrs H4.6: see the pass-through branch in resolve_name_full.
-#[inline]
-fn is_pass_through_scope_kind(kind: SyntaxKind) -> bool {
+const fn is_pass_through_scope_kind(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::Identifier

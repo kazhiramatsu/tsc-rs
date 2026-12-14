@@ -288,3 +288,151 @@ fn declaration_ranges_match_inclusive_containment_in_any_visit_order() {
         }
     }
 }
+
+#[test]
+fn member_order_groups_declared_inherited_and_synthetic_symbols() {
+    use tsc_types::{EscapedName, SymbolFlags};
+    let options = CompilerOptions {
+        stable_type_ordering: Some(true),
+        ..Default::default()
+    };
+    crate::state::test_support::with_program_state(
+        &[
+            ("a.ts", "interface Parent { inherited: number }"),
+            (
+                "b.ts",
+                "declare const paddingOutsideTheParentRange: number;\n\
+                      interface Child extends Parent { z: string; a: boolean }\n\
+                      declare let child: Child;",
+            ),
+        ],
+        &options,
+        |state| {
+            let node =
+                crate::relpin::find_probe_annotation(state.binder.source(1), "child").unwrap();
+            let ty = state.get_type_from_type_node(node).unwrap();
+            let container = state.tables.type_of(ty).symbol.unwrap();
+            let members = state.get_properties_of_type_full(ty).unwrap();
+            let find = |name: &str| {
+                *members
+                    .iter()
+                    .find(|&&id| state.binder.symbol(id).escaped_name.identifier_text() == name)
+                    .unwrap()
+            };
+            let (inherited, z, a) = (find("inherited"), find("z"), find("a"));
+            let last = state.binder.create_symbol(
+                SymbolFlags::PROPERTY,
+                EscapedName::from_identifier_escaped_text("d"),
+            );
+            let first = state.binder.create_symbol(
+                SymbolFlags::PROPERTY,
+                EscapedName::from_identifier_escaped_text("c"),
+            );
+            let mut ids = [last, inherited, a, first, z];
+            state.order_named_members_if_stable(&mut ids, Some(container));
+            assert_eq!(ids, [z, a, inherited, first, last]);
+            state.sort_symbols_if_stable(&mut ids);
+            assert_eq!(ids, [inherited, z, a, first, last]);
+        },
+    );
+}
+
+#[test]
+fn member_order_reuses_positions_only_when_every_declaration_matches() {
+    use super::MemberPermutation;
+    use crate::member_table::{FrozenMembers, MemberTable};
+    use crate::state::SymbolIds;
+
+    let options = CompilerOptions {
+        stable_type_ordering: Some(true),
+        ..Default::default()
+    };
+    crate::state::test_support::with_program_state(
+        &[(
+            "a.ts",
+            "interface Parent<T> { parent: T }
+            interface Child<T> extends Parent<T> {
+                a:T; b:T; c:T; d:T; e:T; f:T; g:T; h:T; i:T; j:T; k:T;
+                l:T; m:T; n:T; o:T; p:T; q:T; r:T; s:T; t:T; u:T; v:T;
+            }
+            declare let first: Child<number>, second: Child<string>;",
+        )],
+        &options,
+        |state| {
+            let mut examples = Vec::new();
+            for name in ["first", "second"] {
+                let node =
+                    crate::relpin::find_probe_annotation(state.binder.source(0), name).unwrap();
+                let ty = state.get_type_from_type_node(node).unwrap();
+                let container = state.tables.type_of(ty).symbol;
+                let expected = state.get_properties_of_type_full(ty).unwrap();
+                let mut table = MemberTable::with_capacity(expected.len());
+                for &member in expected.iter().rev() {
+                    table.insert(&state.binder, member);
+                }
+                examples.push((container, FrozenMembers::from(table), expected));
+            }
+            let [(container, first, expected1), (other, second, expected2)] = &examples[..] else {
+                unreachable!()
+            };
+            assert_eq!(container, other);
+            assert_ne!(first.symbols(), second.symbols());
+            let idx = MemberPermutation::slot(&state.binder, first.symbols(), *container).unwrap();
+            let sorted = state.order_named_member_list(first, first.symbol_list(), *container);
+            assert_eq!(&*sorted, &**expected1);
+            let buffers = state.named_member_order_buffers.take();
+            let entry = &buffers.recent[idx];
+            assert!(entry.matches(&state.binder, second.symbols(), *container));
+            let mut changed = second.symbols().to_vec();
+            changed.swap(1, 2);
+            assert!(!entry.matches(&state.binder, &changed, *container));
+            assert!(!entry.matches(&state.binder, second.symbols(), None));
+            state.named_member_order_buffers.set(buffers);
+            let sorted = state.order_named_member_list(second, second.symbol_list(), *container);
+            assert_eq!(&*sorted, &**expected2);
+            // A repeated declaration makes a position tie. Both IDs must
+            // survive this sort but no permutation may be retained.
+            changed[1] = changed[2];
+            let tied = SymbolIds::from(changed.clone());
+            state.order_named_members_if_stable(&mut changed, *container);
+            assert_eq!(
+                &*state.order_named_member_list(second, tied, *container),
+                &*changed
+            );
+            let buffers = state.named_member_order_buffers.take();
+            assert!(buffers.recent[idx].order.is_empty());
+        },
+    );
+}
+
+#[test]
+fn optional_slots_distinguish_missing_properties_and_undefined_parameters() {
+    for strict in [false, true] {
+        for stable in [false, true] {
+            let options = CompilerOptions {
+                strict_null_checks: Some(strict),
+                exact_optional_property_types: Some(strict),
+                stable_type_ordering: Some(stable),
+                ..CompilerOptions::default()
+            };
+            crate::state::test_support::with_program_state(&[("a.ts", "")], &options, |state| {
+                let number = state.tables.intrinsics.number;
+                for is_property in [false, true] {
+                    assert_eq!(state.add_optionality(number, is_property, false), number);
+                    let ty = state.add_optionality(number, is_property, true);
+                    if strict {
+                        let marker = if is_property {
+                            state.tables.intrinsics.undefined_or_missing
+                        } else {
+                            state.tables.intrinsics.undefined
+                        };
+                        assert_eq!(state.tables.members_of(ty), &[marker, number]);
+                        assert_eq!(state.add_optionality(ty, is_property, true), ty);
+                    } else {
+                        assert_eq!(ty, number);
+                    }
+                }
+            });
+        }
+    }
+}

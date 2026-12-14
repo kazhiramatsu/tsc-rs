@@ -57,7 +57,7 @@ pub enum FlowData<'a> {
 ///
 /// | kind | `a` | `c` |
 /// |---|---|---|
-/// | plain | the payload node (0 = none) | 0 |
+/// | plain | the payload node (0 = none) | 1 for a marked declaration assignment, otherwise 0 |
 /// | SwitchClause | the switch statement | the list holding `clause_start, clause_end` |
 /// | BranchLabel / LoopLabel | the antecedent list | its length (while binding: the list's last cell) |
 /// | ReduceLabel | the target flow | the antecedent list |
@@ -100,6 +100,13 @@ impl FlowNode {
         } else {
             Some(NodeId::new(self.a - 1))
         }
+    }
+
+    /// A variable declaration outside a loop head, or a binding element.
+    /// A mismatch here never needs the additional for-in expression test.
+    #[inline]
+    pub fn is_declaration_assignment(&self) -> bool {
+        self.flags.intersects(FlowFlags::ASSIGNMENT) && self.c != 0
     }
 
     #[inline(always)]
@@ -317,6 +324,12 @@ impl FlowArena {
     #[inline(always)]
     pub fn flow(&self, id: FlowId) -> &FlowNode {
         &self.nodes[id.index() as usize]
+    }
+
+    pub(crate) fn mark_declaration_assignment(&mut self, id: FlowId) {
+        let node = self.flow_mut(id);
+        debug_assert!(node.flags.intersects(FlowFlags::ASSIGNMENT));
+        node.c = 1;
     }
 
     fn flow_mut(&mut self, id: FlowId) -> &mut FlowNode {

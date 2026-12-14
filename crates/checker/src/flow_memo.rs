@@ -241,6 +241,7 @@ struct ShadowHit {
 }
 
 pub(crate) struct FrameMemo {
+    reused_entry: bool,
     key: MemoKey,
     checkpoints: usize,
     #[cfg(any(test, feature = "flow-memo-shadow"))]
@@ -853,13 +854,14 @@ impl CheckerState<'_> {
                     return None;
                 }
                 self.write_flow_memo_reference(data.expression?, bytes)?;
-                let name = self.escaped_text_of(data.name)?;
+                // Escaped names are interned by exact text. Like the
+                // root symbol, a property contributes one fixed-width id.
+                let name = self.identifier_name_of(data.name?)?;
                 // Include the fixed suffix in the reservation so appending
                 // it after the final property cannot immediately regrow.
-                bytes.reserve(1 + 4 + name.len() + 3 * 4);
+                bytes.reserve(1 + 4 + 3 * 4);
                 bytes.push(b'P');
-                bytes.extend_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
-                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(&name.index().to_le_bytes());
             },
             _ if self.kind_of(node) == SyntaxKind::ThisKeyword => bytes.push(b'T'),
             _ => return None,
@@ -876,6 +878,7 @@ impl CheckerState<'_> {
             return None;
         }
         Some(FrameMemo {
+            reused_entry: false,
             key: query.memo_key.clone()?,
             checkpoints: self.flow_memo.checkpoints.len(),
             #[cfg(any(test, feature = "flow-memo-shadow"))]
@@ -903,7 +906,7 @@ impl CheckerState<'_> {
     pub(crate) fn flow_memo_at_node(
         &mut self,
         query: &FlowQuery,
-        memo: &FrameMemo,
+        memo: &mut FrameMemo,
         entry: FlowId,
         flow: FlowId,
         ends_iteration: bool,
@@ -922,6 +925,9 @@ impl CheckerState<'_> {
         if !self.flow_memo_consult_ok(query, hit) {
             return None;
         }
+        // Record this before the shadow walk so it uses the same
+        // replacement policy while still checking every candidate.
+        memo.reused_entry |= flow == entry;
         #[cfg(any(test, feature = "flow-memo-shadow"))]
         {
             self.flow_memo.stats.hits += 1;
@@ -991,7 +997,12 @@ impl CheckerState<'_> {
         // A shared-flow hit settles pending shadow hits but is not a fresh
         // sub-walk. In particular its cache flags describe its original
         // computation, not necessarily the expression-cache epoch now.
+        // An entry hit has no new prefix to publish. Keep the original
+        // memo, including its proven epoch. Re-inserting the same answer
+        // with the flags propagated to its caller would bind even a
+        // cache-independent answer to the current expression cache.
         let store = !shared_hit
+            && !memo.reused_entry
             && result.as_ref().is_ok_and(|&ty| {
                 can_store(taint, ty, height, steps, self.flow_analysis_disabled)
                     && !query.memo_aborted

@@ -73,6 +73,21 @@ fn arena_allocates_sequential_ids() {
 }
 
 #[test]
+fn checker_transient_reads_address_the_arena_record_after_growth() {
+    let mut arena = SymbolArena::with_base(tsc_types::TRANSIENT_SYMBOL_BIT);
+    let name = escape_leading_underscores("x");
+    let ids: Vec<_> = (0..129)
+        .map(|_| arena.alloc(SymbolFlags::TRANSIENT, name))
+        .collect();
+    for id in ids {
+        assert!(std::ptr::eq(
+            arena.transient_symbol(id),
+            arena.get(id).unwrap()
+        ));
+    }
+}
+
+#[test]
 fn persistent_and_transient_partitions_fail_with_typed_exhaustion() {
     let mut persistent = SymbolArena::with_base(tsc_types::TRANSIENT_SYMBOL_BIT - 1);
     assert_eq!(
@@ -470,4 +485,58 @@ fn cloned_symbol_arenas_own_every_declaration_list() {
         cloned.symbol(multiple).declarations(),
         [NodeId::new(1), NodeId::new(2)]
     );
+}
+
+#[test]
+fn first_declaration_requires_an_empty_list_and_no_extra_fields() {
+    let name = escape_leading_underscores("s");
+    let node = NodeId::new(7);
+    let mut symbol = Symbol::new(SymbolFlags::NONE, name);
+    assert!(symbol.try_add_first_declaration(node));
+    assert!(!symbol.try_add_first_declaration(node));
+    assert!(!symbol.try_add_first_declaration(NodeId::new(8)));
+    assert_eq!(symbol.declarations(), &[node]);
+
+    let mut module = Symbol::new(SymbolFlags::VALUE_MODULE, name);
+    module.extras_mut().const_enum_only_module = Some(true);
+    assert!(!module.try_add_first_declaration(node));
+    assert!(module.declarations().is_empty());
+    assert_eq!(module.extras().const_enum_only_module, Some(true));
+}
+
+#[test]
+fn symbol_details_keep_lists_borrowable_across_table_and_list_changes() {
+    let mut pool = DeclarationPool::with_chunk_capacity(16);
+    let mut symbol = Symbol::new(SymbolFlags::NONE, escape_leading_underscores("s"));
+    let plain = symbol.clone();
+    let node = NodeId::new(u32::MAX - 1);
+    let one = pool.alloc(&[node]);
+    let list = pool.alloc(&[node, NodeId::new(2), node]);
+    assert!(symbol.declarations().is_empty());
+    symbol.set_declarations(one);
+    assert_eq!(symbol.declarations(), [node]);
+    assert_eq!(symbol.declaration_list(), one);
+    assert_eq!(symbol.first_declaration(), Some(node));
+    assert_eq!(symbol.tables().count(), 0);
+    symbol.set_declarations(list);
+    assert_eq!(symbol.declarations(), &*list);
+    let before = symbol.clone();
+
+    let export = SymbolId::new(1);
+    symbol.set_export_symbol(export);
+    assert_eq!(symbol.declaration_list(), list);
+    assert_eq!(symbol.first_declaration(), Some(node));
+    assert_eq!(symbol.export_symbol(), Some(export));
+    assert_eq!(before.export_symbol(), None);
+    let copy = symbol.clone();
+    symbol.set_declarations(one);
+    assert_eq!(symbol.declarations(), [node]);
+    assert_eq!(symbol.export_symbol(), Some(export));
+    assert_eq!(copy.declarations(), &*list);
+
+    symbol.set_declarations(Declarations::new());
+    assert!(symbol.declarations().is_empty());
+    assert_eq!(symbol.first_declaration(), None);
+    assert_eq!(symbol.tables().count(), 3);
+    assert_ne!(symbol, plain);
 }

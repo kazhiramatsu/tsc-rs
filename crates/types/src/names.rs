@@ -269,6 +269,17 @@ fn short_key(bytes: &[u8]) -> (u64, u64) {
     }
 }
 
+/// Two words covering every byte, plus a direct-mapped table position.
+/// As with `short_key`, the length participates in equality too.
+#[inline]
+pub(crate) fn short_text_slot(bytes: &[u8], bits: u32) -> (u64, u64, usize) {
+    debug_assert!(bytes.len() <= 16);
+    let (a, b) = short_key(bytes);
+    let hash =
+        (a ^ b.rotate_left(29) ^ (bytes.len() as u64) << 59).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (a, b, (hash >> (64 - bits)) as usize)
+}
+
 impl NameCache {
     fn new() -> Self {
         let short = ShortSlot {
@@ -302,10 +313,8 @@ impl NameCache {
     #[inline]
     fn escaped_id(&mut self, bytes: &[u8], intern: impl FnOnce(Option<u64>) -> u32) -> u32 {
         if bytes.len() <= 16 {
-            let (a, b) = short_key(bytes);
-            let hash = (a ^ b.rotate_left(29) ^ (bytes.len() as u64) << 59)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let slot = &mut self.short[(hash >> (64 - NAME_CACHE_BITS)) as usize];
+            let (a, b, index) = short_text_slot(bytes, NAME_CACHE_BITS);
+            let slot = &mut self.short[index];
             if slot.len as usize == bytes.len() && slot.a == a && slot.b == b {
                 debug_assert_eq!(tsc_store::names::text(slot.id), bytes);
                 return slot.id;
@@ -321,30 +330,36 @@ impl NameCache {
             }
             id
         } else {
-            let hash = hash_bytes(bytes);
-            let slot = &mut self.long[hash as usize & ((1 << NAME_CACHE_BITS) - 1)];
-            if slot.hash == hash
-                && slot.len as usize == bytes.len()
-                && if bytes.len() <= slot.text.len() {
-                    slot.text[..bytes.len()] == *bytes
-                } else {
-                    tsc_store::names::text(slot.id) == bytes
-                }
-            {
-                debug_assert_eq!(tsc_store::names::text(slot.id), bytes);
-                return slot.id;
-            }
-            let id = intern(Some(hash));
-            if !bytes.starts_with(b"__") {
-                slot.hash = hash;
-                slot.id = id;
-                slot.len = bytes.len() as u32;
-                if bytes.len() <= slot.text.len() {
-                    slot.text[..bytes.len()].copy_from_slice(bytes);
-                }
-            }
-            id
+            self.escaped_long_id(bytes, intern)
         }
+    }
+
+    #[inline(never)]
+    fn escaped_long_id(&mut self, bytes: &[u8], intern: impl FnOnce(Option<u64>) -> u32) -> u32 {
+        debug_assert!(bytes.len() > 16);
+        let hash = hash_bytes(bytes);
+        let slot = &mut self.long[hash as usize & ((1 << NAME_CACHE_BITS) - 1)];
+        if slot.hash == hash
+            && slot.len as usize == bytes.len()
+            && if bytes.len() <= slot.text.len() {
+                slot.text[..bytes.len()] == *bytes
+            } else {
+                tsc_store::names::text(slot.id) == bytes
+            }
+        {
+            debug_assert_eq!(tsc_store::names::text(slot.id), bytes);
+            return slot.id;
+        }
+        let id = intern(Some(hash));
+        if !bytes.starts_with(b"__") {
+            slot.hash = hash;
+            slot.id = id;
+            slot.len = bytes.len() as u32;
+            if bytes.len() <= slot.text.len() {
+                slot.text[..bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        id
     }
 }
 

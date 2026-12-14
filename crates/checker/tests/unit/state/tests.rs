@@ -281,3 +281,29 @@ fn signature_predicate_memos_distinguish_unknown_negative_and_untyped_assertions
     signature.set_type_predicate(None);
     assert!(matches!(signature.type_predicate(), Some(None)));
 }
+
+#[test]
+fn colliding_member_lookups_check_the_table_and_clear_on_generation_wrap() {
+    use super::{ResolvedMembers, MEMBER_GROUPS, RECENT_MEMBERS};
+    use crate::member_table::HashedName;
+    with_program_state(&[("a.ts", "")], &CompilerOptions::default(), |state| {
+        let name = tsc_types::EscapedName::from_identifier_escaped_text("same");
+        let key = HashedName::new(name);
+        let symbol = state.binder.create_symbol(SymbolFlags::PROPERTY, name);
+        let mut record = ResolvedMembers::default();
+        record.members.insert(&state.binder, symbol);
+        let first = state.alloc_members(record);
+        for _ in 1..RECENT_MEMBERS {
+            state.alloc_members(ResolvedMembers::default());
+        }
+        let other = state.alloc_members(ResolvedMembers::default());
+        assert_eq!(state.lookup_member(first, key), Some(symbol));
+        assert_eq!(state.lookup_member(other, key), None);
+        assert_eq!(state.lookup_member(first, key), Some(symbol));
+
+        let group = first.position() as usize % MEMBER_GROUPS;
+        state.member_lookups.generations[group] = u32::MAX;
+        *state.members_mut(first) = ResolvedMembers::default();
+        assert_eq!(state.lookup_member(first, key), None);
+    });
+}

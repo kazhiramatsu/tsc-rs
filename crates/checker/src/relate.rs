@@ -61,9 +61,30 @@ impl RelationKind {
 /// the six result bits share its slot. Other pairs keep their full key.
 #[derive(Debug, Default)]
 pub struct RelationCache {
+    recent: RecentPairs,
     pairs: hashbrown::HashTable<u64>,
     wide_pairs: HashMap<(u32, u32, i32), RelationComparisonResult>,
     generics: HashMap<Arc<str>, RelationComparisonResult>,
+}
+
+/// A front for compact pairs, including misses. A failed initial
+/// object-pair probe is often repeated immediately by the full relation.
+/// Each cache belongs to just one relation and one checker.
+const RECENT_PAIRS: usize = 64;
+type PairProbe = (u64, Option<RelationComparisonResult>);
+
+#[derive(Debug)]
+struct RecentPairs {
+    slots: Box<[PairProbe; RECENT_PAIRS]>,
+}
+
+impl Default for RecentPairs {
+    fn default() -> Self {
+        // A compact key has at most 58 bits.
+        Self {
+            slots: Box::new([(u64::MAX, None); RECENT_PAIRS]),
+        }
+    }
 }
 
 const RESULT_BITS: u32 = 6;
@@ -99,6 +120,28 @@ impl RelationCache {
             } => self.get_canonical(&CanonicalRelationKey::pair(*source, *target, *intersection)),
             RelationKey::Generic(text) => self.get_generic(text),
         }
+    }
+
+    /// Only the exact key hits. A collision just repeats the authoritative
+    /// table read. The only mutations go through insert_canonical, which
+    /// updates the slot on both a first insert and a replacement.
+    #[inline]
+    pub(crate) fn probe_canonical(
+        &mut self,
+        key: &CanonicalRelationKey,
+    ) -> Option<RelationComparisonResult> {
+        let CanonicalRelationKey::Compact(bits) = *key else {
+            return self.get_canonical(key);
+        };
+        let index = pair_hash(bits) as usize % RECENT_PAIRS;
+        let (saved, answer) = self.recent.slots[index];
+        if bits == saved {
+            debug_assert_eq!(answer, self.get_canonical(key));
+            return answer;
+        }
+        let answer = self.get_canonical(key);
+        self.recent.slots[index] = (bits, answer);
+        answer
     }
 
     #[inline]
@@ -156,6 +199,7 @@ impl RelationCache {
         match key {
             CanonicalRelationKey::Compact(key) => {
                 let hash = pair_hash(key);
+                self.recent.slots[hash as usize % RECENT_PAIRS] = (key, Some(value));
                 if (0..=RESULT_MASK as i32).contains(&value.bits()) {
                     // Preserve even values constructed with nonstandard result bits:
                     // those use the full table and may be replaced by a packed value.
@@ -187,7 +231,10 @@ impl RelationCache {
                     .map(|entry| pair_result(entry.remove().0));
                 self.wide_pairs.insert(unpack_pair(key), value).or(previous)
             }
-            CanonicalRelationKey::Wide(pair) => self.wide_pairs.insert(pair, value),
+            CanonicalRelationKey::Wide(pair) => {
+                debug_assert!(packed_pair(pair.0, pair.1, pair.2).is_none());
+                self.wide_pairs.insert(pair, value)
+            }
             CanonicalRelationKey::Generic(text) => self.insert_generic(text, value),
         }
     }
@@ -221,6 +268,7 @@ impl RelationCache {
 
     fn memory_usage(&self) -> usize {
         self.pairs.allocation_size()
+            + std::mem::size_of_val(&*self.recent.slots)
             + self.wide_pairs.capacity()
                 * (std::mem::size_of::<((u32, u32, i32), RelationComparisonResult)>() + 1)
                 * 8
@@ -435,6 +483,7 @@ impl RelationCaches {
     pub(crate) fn with_capacity_hint(symbols: usize) -> Self {
         Self {
             per_relation: std::array::from_fn(|index| RelationCache {
+                recent: RecentPairs::default(),
                 pairs: hashbrown::HashTable::with_capacity(
                     if index == RelationKind::Assignable.cache_index() {
                         (symbols / 4).min(1 << 16)

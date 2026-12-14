@@ -61,27 +61,33 @@ impl<'a> BinderWorker<'a> {
     ///
     /// setParent is unnecessary (arena parents are finalized at parse
     /// time).
-    #[inline(never)]
+    #[inline]
     pub fn bind(&mut self, node: Option<NodeId>) {
         #[cfg(test)]
         if tests::reference_bind_enabled() {
             self.bind_reference_spine(node);
             return;
         }
-        let Some(node) = node else { return };
+        if let Some(node) = node {
+            self.bind_node(node);
+        }
+    }
+
+    #[inline(never)]
+    fn bind_node(&mut self, node: NodeId) {
         let kind = kind_of(self.source, node);
+        // About a third of the nodes are identifiers. In TS they have no
+        // child, container or JSDoc work. Go directly to their binding.
+        if kind == SyntaxKind::Identifier && !self.is_in_js_file() {
+            self.bind_identifier(node);
+            return;
+        }
         self.bind_kind_dispatch(node, kind);
     }
 
     #[inline(never)]
     fn bind_known_kind<const KIND: u16>(&mut self, node: NodeId) {
         let kind = const { SyntaxKind::from_u16(KIND).expect("a generated syntax kind") };
-        // A TS identifier has no child/container or JSDoc work. Keep its
-        // binding outside the declaration dispatch and its larger frame.
-        if kind == SyntaxKind::Identifier && !self.is_in_js_file() {
-            self.bind_identifier(node);
-            return;
-        }
         // A function declaration of a statement list binds before the other
         // statements; tsgo's namespaces reparsed from its JSDoc are statements
         // of their own, bound in their place (bind_each_functions_first).
@@ -376,7 +382,7 @@ impl<'a> BinderWorker<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn bind_identifier(&mut self, node: NodeId) {
         if self.identifier_is_in_jsdoc_namespace(node) {
             self.bind_identifier_namespace(node);
@@ -3933,8 +3939,9 @@ impl<'a> BinderWorker<'a> {
     /// tsc-port: bindInitializedVariableFlow @6.0.3
     /// tsc-hash: e9c164569b121158d5f60d39b927cd18f698f4fc16a6f75e6005313c69080950
     /// tsc-span: _tsc.js:43671-43680
-    fn bind_initialized_variable_flow(&mut self, node: NodeId) {
-        let name = if kind_of(self.source, node) == SyntaxKind::OmittedExpression {
+    fn bind_initialized_variable_flow(&mut self, node: NodeId, in_for_in_or_of: bool) {
+        let kind = kind_of(self.source, node);
+        let name = if kind == SyntaxKind::OmittedExpression {
             None
         } else {
             name_field_of(self.source, node)
@@ -3961,14 +3968,23 @@ impl<'a> BinderWorker<'a> {
                 };
                 if let Some(elements) = elements {
                     for &child in &self.source.arena.node_array(elements).nodes.to_vec() {
-                        self.bind_initialized_variable_flow(child);
+                        self.bind_initialized_variable_flow(child, false);
                     }
                 }
                 return;
             }
         }
         let current = self.current_flow_id();
-        self.current_flow = Some(self.create_flow_mutation(FlowFlags::ASSIGNMENT, current, node));
+        let assignment = self.create_flow_mutation(FlowFlags::ASSIGNMENT, current, node);
+        if !in_for_in_or_of
+            && matches!(
+                kind,
+                SyntaxKind::VariableDeclaration | SyntaxKind::BindingElement
+            )
+        {
+            self.flow.mark_declaration_assignment(assignment);
+        }
+        self.current_flow = Some(assignment);
     }
 
     /// tsc-port: bindVariableDeclarationFlow @6.0.3
@@ -3989,7 +4005,7 @@ impl<'a> BinderWorker<'a> {
                 )
             });
         if has_initializer || in_for_in_or_of {
-            self.bind_initialized_variable_flow(node);
+            self.bind_initialized_variable_flow(node, in_for_in_or_of);
         }
     }
 

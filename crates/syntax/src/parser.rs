@@ -532,24 +532,23 @@ fn single_line_comment_end(bytes: &[u8], mut from: usize) -> usize {
 /// tsgo `scanner.go hasJSDocTag(commentText, "deprecated")` over each `@`
 /// of a comment: the tag name followed by whitespace, `}`, `*` or the end.
 fn comment_has_deprecated_tag(comment: &str) -> bool {
-    comment_has_jsdoc_tag(comment, "deprecated")
+    comment_has_jsdoc_tag(comment, &["deprecated"])
 }
 
-fn comment_has_jsdoc_tag(comment: &str, tag: &str) -> bool {
+/// Look for all requested tags in one pass, including subsequent @s
+/// after a tag with the right prefix but the wrong terminator.
+fn comment_has_jsdoc_tag(comment: &str, tags: &[&str]) -> bool {
     let bytes = comment.as_bytes();
-    let mut rest = bytes;
-    while let Some(at) = rest.iter().position(|&byte| byte == b'@') {
-        rest = &rest[at + 1..];
-        if let Some(after) = rest.strip_prefix(tag.as_bytes()) {
-            if after
-                .first()
-                .is_none_or(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'}' | b'*'))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    memchr::memchr_iter(b'@', bytes).any(|at| {
+        let rest = &bytes[at + 1..];
+        tags.iter().any(|tag| {
+            rest.strip_prefix(tag.as_bytes()).is_some_and(|after| {
+                after
+                    .first()
+                    .is_none_or(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'}' | b'*'))
+            })
+        })
+    })
 }
 
 pub fn jsdoc_comment_ranges(text: &str, kind: SyntaxKind, pos: usize) -> Vec<(usize, usize)> {
@@ -10071,6 +10070,13 @@ impl<'text> Parser<'text> {
                 return self.names.escape_source_range(self.source_text, range);
             }
         }
+        self.current_token_name_from_value()
+    }
+
+    // Escapes and tokens without a source range need the scanner's
+    // decoded value or the token spelling.
+    #[inline(never)]
+    fn current_token_name_from_value(&mut self) -> tsc_types::EscapedName {
         let value = self.scanner.token_value();
         if value.is_empty() {
             return tsc_types::EscapedName::escape(token_to_string(self.token()).as_str().into());
@@ -10549,9 +10555,10 @@ impl<'text> Parser<'text> {
             let javascript = self.javascript_file;
             let eager = javascript
                 || ranges.iter().any(|&(start, end)| {
-                    ["see", "link", "linkcode", "linkplain"]
-                        .iter()
-                        .any(|tag| comment_has_jsdoc_tag(&self.source_text[start..end], tag))
+                    comment_has_jsdoc_tag(
+                        &self.source_text[start..end],
+                        &["see", "link", "linkcode", "linkplain"],
+                    )
                 });
             for &(start, comment_end) in ranges {
                 if comment_end <= end {

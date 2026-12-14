@@ -457,7 +457,14 @@ impl<'a> CheckerState<'a> {
         debug_assert_eq!(self.flow_memo.frame_depth(), frame_depth);
         debug_assert_eq!(query.reduce_depth, 0);
         self.shared_flow.restore(shared_checkpoint);
-        walk.and_then(|flow_type| self.flow_query_postlude(&query, flow_type.get_type()))
+        walk.and_then(|flow_type| {
+            self.flow_query_postlude(
+                query.reference,
+                query.synthetic_props.is_some(),
+                query.declared_type,
+                flow_type.get_type(),
+            )
+        })
     }
 
     /// The synthetic head's condition step — getTypeAtFlowCondition's
@@ -513,6 +520,29 @@ impl<'a> CheckerState<'a> {
             return Ok(declared_type);
         };
         self.flow_invocation_count += 1;
+        let arena = self.binder.flow_arena(flow_file);
+        let first = arena.flow(flow_node);
+        if first.flags.intersects(FlowFlags::START)
+            && first
+                .payload_node()
+                .is_none_or(|node| Some(node) == flow_container)
+        {
+            // A fresh query at its own Start has no outer flow to resume
+            // and no shared answer to consume. The single height-zero
+            // step cannot publish a memo. Keep the walk/frame serials and
+            // propagate its counter flags just as for an uncached walk.
+            self.flow_memo.next_serial();
+            let saved_height = self.flow_memo.save_height();
+            let frame = self.flow_frame_begin();
+            self.flow_frame_end(frame);
+            self.flow_memo.restore_height(saved_height);
+            return self.flow_query_postlude(
+                reference,
+                synthetic_props.is_some(),
+                declared_type,
+                initial_type,
+            );
+        }
         let shared_checkpoint = self.shared_flow.begin_query();
         let shared_flow_start = self.shared_flow.len();
         let mut query = FlowQuery {
@@ -521,7 +551,7 @@ impl<'a> CheckerState<'a> {
             initial_type,
             flow_container,
             file: flow_file,
-            arena: self.binder.flow_arena(flow_file),
+            arena,
             flow_depth: 0,
             shared_flow_start,
             walk_floor: self.flow_memo.next_serial(),
@@ -557,7 +587,14 @@ impl<'a> CheckerState<'a> {
         // so a CheckAbort unwind leaves no shared-cache residue (the
         // unwind invariant).
         self.shared_flow.restore(shared_checkpoint);
-        walk.and_then(|flow_type| self.flow_query_postlude(&query, flow_type.get_type()))
+        walk.and_then(|flow_type| {
+            self.flow_query_postlude(
+                query.reference,
+                query.synthetic_props.is_some(),
+                query.declared_type,
+                flow_type.get_type(),
+            )
+        })
     }
 
     /// The getFlowTypeOfReference tail (70407-70411): evolving-array
@@ -566,7 +603,9 @@ impl<'a> CheckerState<'a> {
     /// get_flow_type_of_reference_at (same tsc span).
     fn flow_query_postlude(
         &mut self,
-        query: &FlowQuery,
+        reference: NodeId,
+        synthetic: bool,
+        declared_type: TypeId,
         evolved_type: TypeId,
     ) -> CheckResult<TypeId> {
         // The getFlowTypeOfReference postlude (70408): an
@@ -580,19 +619,19 @@ impl<'a> CheckerState<'a> {
             .tables
             .object_flags_of(evolved_type)
             .intersects(tsc_types::ObjectFlags::EVOLVING_ARRAY)
-            && query.synthetic_props.is_none()
-            && self.is_evolving_array_operation_target(query.reference)?
+            && !synthetic
+            && self.is_evolving_array_operation_target(reference, /*check_properties*/ true)?
         {
             self.auto_array_type()?
         } else {
             self.finalize_evolving_array_type(evolved_type)?
         };
         if result_type == self.tables.intrinsics.unreachable_never {
-            return Ok(query.declared_type);
+            return Ok(declared_type);
         }
-        if query.synthetic_props.is_none()
+        if !synthetic
             && self
-                .parent_of(query.reference)
+                .parent_of(reference)
                 .is_some_and(|parent| self.kind_of(parent) == SyntaxKind::NonNullExpression)
             && !self
                 .tables
@@ -606,7 +645,7 @@ impl<'a> CheckerState<'a> {
             let filtered =
                 self.get_type_with_facts(result_type, tsc_types::TypeFacts::NE_UNDEFINED_OR_NULL)?;
             if self.tables.flags_of(filtered).intersects(TypeFlags::NEVER) {
-                return Ok(query.declared_type);
+                return Ok(declared_type);
             }
         }
         Ok(result_type)
@@ -709,7 +748,7 @@ impl<'a> CheckerState<'a> {
             return Ok(FlowType::Type(self.tables.intrinsics.error));
         }
         let frame = self.flow_frame_begin();
-        let memo = self.flow_frame_memo(query);
+        let mut memo = self.flow_frame_memo(query);
         query.flow_depth += 1;
         let mut shared: Option<FlowId> = None;
         let mut shared_height = None;
@@ -738,7 +777,7 @@ impl<'a> CheckerState<'a> {
             let antecedents = flags
                 .intersects(FlowFlags::BRANCH_LABEL | FlowFlags::LOOP_LABEL)
                 .then(|| self.flow_label_antecedents_from(query.file, flow_arena, flow, flow_node));
-            if let Some(memo) = memo.as_ref() {
+            if let Some(memo) = memo.as_mut() {
                 let ends_iteration = flags.intersects(
                     FlowFlags::TRUE_CONDITION
                         | FlowFlags::FALSE_CONDITION
@@ -920,7 +959,19 @@ impl<'a> CheckerState<'a> {
         let node = flow_node
             .payload_node()
             .expect("ASSIGNMENT flow nodes carry a node payload (binder flow.rs)");
-        if self.is_matching_query_reference(query, node)? {
+        // The binder has identified initialized declarations where a mismatch
+        // cannot narrow the expression on the right of a for-in loop. Read
+        // both symbols at the point of use, just as in the general matcher.
+        let declaration = flow_node.is_declaration_assignment();
+        let matched = if declaration
+            && query.has_identifier_root()
+            && query.synthetic_props.is_none()
+        {
+            self.identifier_matches_declaration(query.reference, node, Some(query.identifier_root))?
+        } else {
+            self.is_matching_query_reference(query, node)?
+        };
+        if matched {
             if !self.is_reachable_flow_node(query.file, flow)? {
                 return Ok(Some(FlowType::Type(
                     self.tables.intrinsics.unreachable_never,
@@ -988,7 +1039,7 @@ impl<'a> CheckerState<'a> {
             }
             return Ok(Some(FlowType::Type(query.declared_type)));
         }
-        if self.kind_of(node) == SyntaxKind::VariableDeclaration {
+        if !declaration && self.kind_of(node) == SyntaxKind::VariableDeclaration {
             let grand = self
                 .parent_of(node)
                 .and_then(|parent| self.parent_of(parent));
@@ -1846,7 +1897,11 @@ impl<'a> CheckerState<'a> {
         file: usize,
         flow: FlowId,
     ) -> CheckResult<bool> {
-        let result = self.is_reachable_flow_node_worker(file, flow, false)?;
+        if self.last_flow_node == Some((file, flow)) {
+            return Ok(self.last_flow_node_reachable);
+        }
+        let arena = self.binder.flow_arena(file);
+        let result = self.is_reachable_flow_node_worker(file, arena, flow, false)?;
         self.last_flow_node = Some((file, flow));
         self.last_flow_node_reachable = result;
         Ok(result)
@@ -1905,14 +1960,20 @@ impl<'a> CheckerState<'a> {
     fn is_reachable_flow_node_worker(
         &mut self,
         file: usize,
+        arena: &FlowArena,
         mut flow: FlowId,
         mut no_cache_check: bool,
     ) -> CheckResult<bool> {
+        // The file's graph is fixed for this walk. Read each node once,
+        // but consult the current label overrides and last result on
+        // every iteration, including after calls back into the checker.
+        let nodes = arena.nodes();
         loop {
             if self.last_flow_node == Some((file, flow)) {
                 return Ok(self.last_flow_node_reachable);
             }
-            let flags = self.flow_flags_of(file, flow);
+            let flow_node = &nodes[flow.index() as usize];
+            let flags = flow_node.flags;
             if flags.intersects(FlowFlags::SHARED) {
                 // tsgo isReachableFlowNodeWorker (checker/flow.go:2528-2537):
                 // a shared node's reachability is cached only while no
@@ -1921,7 +1982,7 @@ impl<'a> CheckerState<'a> {
                     if let Some(reachable) = self.flow_node_reachable.get(&(file, flow)) {
                         return Ok(reachable);
                     }
-                    let reachable = self.is_reachable_flow_node_worker(file, flow, true)?;
+                    let reachable = self.is_reachable_flow_node_worker(file, arena, flow, true)?;
                     self.flow_node_reachable.insert((file, flow), reachable);
                     return Ok(reachable);
                 }
@@ -1930,10 +1991,10 @@ impl<'a> CheckerState<'a> {
             if flags.intersects(
                 FlowFlags::ASSIGNMENT | FlowFlags::CONDITION | FlowFlags::ARRAY_MUTATION,
             ) {
-                flow = self.flow_antecedent(file, flow);
+                flow = plain_flow_antecedent(flow_node);
             } else if flags.intersects(FlowFlags::CALL) {
-                let node = self
-                    .flow_payload_node(file, flow)
+                let node = flow_node
+                    .payload_node()
                     .expect("CALL flow nodes carry a node payload (binder flow.rs)");
                 if let Some(signature) = self.get_effects_signature(node)? {
                     if let Some(predicate) = self.get_type_predicate_of_signature(signature)? {
@@ -1965,16 +2026,19 @@ impl<'a> CheckerState<'a> {
                         return Ok(false);
                     }
                 }
-                flow = self.flow_antecedent(file, flow);
+                flow = plain_flow_antecedent(flow_node);
             } else if flags.intersects(FlowFlags::BRANCH_LABEL) {
-                for &antecedent in self.flow_label_antecedents(file, flow).iter() {
-                    if self.is_reachable_flow_node_worker(file, antecedent, false)? {
+                for &antecedent in self
+                    .flow_label_antecedents_from(file, arena, flow, flow_node)
+                    .iter()
+                {
+                    if self.is_reachable_flow_node_worker(file, arena, antecedent, false)? {
                         return Ok(true);
                     }
                 }
                 return Ok(false);
             } else if flags.intersects(FlowFlags::LOOP_LABEL) {
-                let antecedents = self.flow_label_antecedents(file, flow);
+                let antecedents = self.flow_label_antecedents_from(file, arena, flow, flow_node);
                 match antecedents.first() {
                     Some(&entry_edge) => flow = entry_edge,
                     None => return Ok(false),
@@ -1984,7 +2048,7 @@ impl<'a> CheckerState<'a> {
                     switch_statement,
                     clause_start,
                     clause_end,
-                } = self.binder.file(file).flow.payload(flow)
+                } = arena.payload(flow)
                 else {
                     unreachable!("SWITCH_CLAUSE flag implies SwitchClause payload");
                 };
@@ -1993,17 +2057,15 @@ impl<'a> CheckerState<'a> {
                 {
                     return Ok(false);
                 }
-                flow = self.flow_antecedent(file, flow);
+                flow = plain_flow_antecedent(flow_node);
             } else if flags.intersects(FlowFlags::REDUCE_LABEL) {
                 self.last_flow_node = None;
-                let FlowData::ReduceLabel { target, .. } =
-                    self.binder.file(file).flow.payload(flow)
-                else {
+                let FlowData::ReduceLabel { target, .. } = arena.payload(flow) else {
                     unreachable!("REDUCE_LABEL flag implies ReduceLabel payload");
                 };
-                let antecedent = self.flow_antecedent(file, flow);
+                let antecedent = plain_flow_antecedent(flow_node);
                 let saved = self.replace_reduce_label((file, target), Some(flow));
-                let result = self.is_reachable_flow_node_worker(file, antecedent, false);
+                let result = self.is_reachable_flow_node_worker(file, arena, antecedent, false);
                 self.replace_reduce_label((file, target), saved);
                 return result;
             } else {
@@ -2666,26 +2728,27 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: getReferenceRoot @6.0.3
     /// tsc-hash: 20b35236e728c6c99463ecf9e08b756b5bdd371bea4cddde41072c860d2a6fb5
     /// tsc-span: _tsc.js:69928-69931
-    fn get_reference_root(&self, node: NodeId) -> NodeId {
-        let Some(parent) = self.parent_of(node) else {
-            return node;
-        };
-        let hop = match_record! { self.record_of(parent), {
-            as_parenthesized_expression(_) => true,
-            as_binary_expression(data) => {
-                let (left, right, operator) = (data.left, data.right, data.operator_token);
-                match operator.map(|operator| self.kind_of(operator)) {
-                    Some(SyntaxKind::EqualsToken) => left == Some(node),
-                    Some(SyntaxKind::CommaToken) => right == Some(node),
-                    _ => false,
-                }
-            },
-            _ => false,
-        }};
-        if hop {
-            self.get_reference_root(parent)
-        } else {
-            node
+    /// Return the parent we inspected together with the root. Only a
+    /// reference with a parent can be an array-operation target.
+    #[inline]
+    fn get_reference_root(&self, mut node: NodeId) -> Option<(NodeId, NodeId)> {
+        loop {
+            let parent = self.parent_of(node)?;
+            let hop = match_record! { self.record_of(parent), {
+                as_parenthesized_expression(_) => true,
+                as_binary_expression(data) => {
+                    match data.operator_token.map(|operator| self.kind_of(operator)) {
+                        Some(SyntaxKind::EqualsToken) => data.left == Some(node),
+                        Some(SyntaxKind::CommaToken) => data.right == Some(node),
+                        _ => false,
+                    }
+                },
+                _ => false,
+            }};
+            if !hop {
+                return Some((node, parent));
+            }
+            node = parent;
         }
     }
 
@@ -2871,23 +2934,23 @@ impl<'a> CheckerState<'a> {
     /// tsc-port: isEvolvingArrayOperationTarget @6.0.3
     /// tsc-hash: 952c9cdadcc0204fcaa726dfc86ec9b7259039a58ab7349b77718a4e145f0875
     /// tsc-span: _tsc.js:70111-70117
-    pub(crate) fn is_evolving_array_operation_target(&mut self, node: NodeId) -> CheckResult<bool> {
-        let root = self.get_reference_root(node);
-        let Some(parent) = self.parent_of(root) else {
+    #[inline]
+    pub(crate) fn is_evolving_array_operation_target(
+        &mut self,
+        node: NodeId,
+        check_properties: bool,
+    ) -> CheckResult<bool> {
+        let Some((root, parent)) = self.get_reference_root(node) else {
             return Ok(false);
         };
-        if self.kind_of(parent) == SyntaxKind::PropertyAccessExpression {
+        if check_properties && self.kind_of(parent) == SyntaxKind::PropertyAccessExpression {
             let name = match self.record_of(parent).as_property_access_expression() {
                 Some(data) => data.name,
                 _ => None,
             };
             let name_is_identifier =
                 name.is_some_and(|name| self.kind_of(name) == SyntaxKind::Identifier);
-            // The name is compared by identity. Every reference under a
-            // property access comes through here (checkIdentifier asks
-            // before it knows whether the answer matters), and reading the
-            // name's text for three comparisons was a read of the name
-            // table each time.
+            // Compare the names by identity without reading their text.
             let name_id = name.and_then(|name| self.identifier_name_of(name));
             let grand_is_call = self
                 .parent_of(parent)
@@ -2902,13 +2965,9 @@ impl<'a> CheckerState<'a> {
                 return Ok(true);
             }
         }
-        if self.kind_of(parent) == SyntaxKind::ElementAccessExpression {
-            let (expression, argument) = match self.record_of(parent).as_element_access_expression()
-            {
-                Some(data) => (data.expression, data.argument_expression),
-                _ => (None, None),
-            };
-            if expression == Some(root) {
+        if let Some(data) = self.record_of(parent).as_element_access_expression() {
+            let argument = data.argument_expression;
+            if data.expression == Some(root) {
                 let Some(grand) = self.parent_of(parent) else {
                     return Ok(false);
                 };
@@ -3951,17 +4010,26 @@ impl<'a> CheckerState<'a> {
                 Ok(source_symbol == target_symbol)
             }
             SyntaxKind::VariableDeclaration | SyntaxKind::BindingElement => {
-                let Some(source_symbol) = self.get_matching_identifier_symbol(source, location)?
-                else {
-                    return Ok(false);
-                };
-                let exported = self.get_export_symbol_of_value_symbol_if_exported(source_symbol);
-                Ok(self
-                    .get_symbol_of_declaration_opt(target)
-                    .is_some_and(|target_symbol| exported == target_symbol))
+                self.identifier_matches_declaration(source, target, location)
             }
             _ => Ok(false),
         }
+    }
+
+    #[inline]
+    fn identifier_matches_declaration(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        location: Option<IdentifierRoot>,
+    ) -> CheckResult<bool> {
+        let Some(source_symbol) = self.get_matching_identifier_symbol(source, location)? else {
+            return Ok(false);
+        };
+        let exported = self.get_export_symbol_of_value_symbol_if_exported(source_symbol);
+        Ok(self
+            .get_symbol_of_declaration_opt(target)
+            .is_some_and(|target_symbol| exported == target_symbol))
     }
 
     /// Property/symbol work after the target-first normalization and the

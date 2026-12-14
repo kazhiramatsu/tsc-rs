@@ -11372,18 +11372,24 @@ impl Node {
     /// The `body` field of a kind that has one, read from its slot.
     #[inline]
     pub fn body_field(&self) -> Option<NodeId> {
-        let index = match self.kind {
-            SyntaxKind::ClassStaticBlockDeclaration => 0,
-            SyntaxKind::ArrowFunction
-            | SyntaxKind::Constructor
-            | SyntaxKind::FunctionExpression => 1,
-            SyntaxKind::GetAccessor
-            | SyntaxKind::MethodDeclaration
-            | SyntaxKind::ModuleDeclaration
-            | SyntaxKind::SetAccessor => 2,
-            SyntaxKind::FunctionDeclaration => 5,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::ClassStaticBlockDeclaration as usize] = 0;
+            slots[SyntaxKind::ArrowFunction as usize] = 1;
+            slots[SyntaxKind::Constructor as usize] = 1;
+            slots[SyntaxKind::FunctionExpression as usize] = 1;
+            slots[SyntaxKind::GetAccessor as usize] = 2;
+            slots[SyntaxKind::MethodDeclaration as usize] = 2;
+            slots[SyntaxKind::ModuleDeclaration as usize] = 2;
+            slots[SyntaxKind::SetAccessor as usize] = 2;
+            slots[SyntaxKind::FunctionDeclaration as usize] = 5;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeId::from_position(self.slot(index))
     }
 
@@ -11432,45 +11438,52 @@ impl Node {
     /// The `expression` field of a kind that has one, read from its slot.
     #[inline]
     pub fn expression_field(&self) -> Option<NodeId> {
-        let index = match self.kind {
-            SyntaxKind::AsExpression
-            | SyntaxKind::AwaitExpression
-            | SyntaxKind::CallExpression
-            | SyntaxKind::CaseClause
-            | SyntaxKind::ComputedPropertyName
-            | SyntaxKind::Decorator
-            | SyntaxKind::DeleteExpression
-            | SyntaxKind::ElementAccessExpression
-            | SyntaxKind::ExpressionStatement
-            | SyntaxKind::ExternalModuleReference
-            | SyntaxKind::IfStatement
-            | SyntaxKind::JsxSpreadAttribute
-            | SyntaxKind::NewExpression
-            | SyntaxKind::NonNullExpression
-            | SyntaxKind::ParenthesizedExpression
-            | SyntaxKind::PartiallyEmittedExpression
-            | SyntaxKind::ReturnStatement
-            | SyntaxKind::SatisfiesExpression
-            | SyntaxKind::SpreadAssignment
-            | SyntaxKind::SpreadElement
-            | SyntaxKind::SwitchStatement
-            | SyntaxKind::TemplateSpan
-            | SyntaxKind::ThrowStatement
-            | SyntaxKind::TypeOfExpression
-            | SyntaxKind::VoidExpression
-            | SyntaxKind::WithStatement => 0,
-            SyntaxKind::DoStatement
-            | SyntaxKind::ExportAssignment
-            | SyntaxKind::ExpressionWithTypeArguments
-            | SyntaxKind::JsxExpression
-            | SyntaxKind::PropertyAccessExpression
-            | SyntaxKind::TypeAssertionExpression
-            | SyntaxKind::WhileStatement
-            | SyntaxKind::YieldExpression => 1,
-            SyntaxKind::ForInStatement | SyntaxKind::ForOfStatement => 2,
-            SyntaxKind::TypeParameter => 4,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::AsExpression as usize] = 0;
+            slots[SyntaxKind::AwaitExpression as usize] = 0;
+            slots[SyntaxKind::CallExpression as usize] = 0;
+            slots[SyntaxKind::CaseClause as usize] = 0;
+            slots[SyntaxKind::ComputedPropertyName as usize] = 0;
+            slots[SyntaxKind::Decorator as usize] = 0;
+            slots[SyntaxKind::DeleteExpression as usize] = 0;
+            slots[SyntaxKind::ElementAccessExpression as usize] = 0;
+            slots[SyntaxKind::ExpressionStatement as usize] = 0;
+            slots[SyntaxKind::ExternalModuleReference as usize] = 0;
+            slots[SyntaxKind::IfStatement as usize] = 0;
+            slots[SyntaxKind::JsxSpreadAttribute as usize] = 0;
+            slots[SyntaxKind::NewExpression as usize] = 0;
+            slots[SyntaxKind::NonNullExpression as usize] = 0;
+            slots[SyntaxKind::ParenthesizedExpression as usize] = 0;
+            slots[SyntaxKind::PartiallyEmittedExpression as usize] = 0;
+            slots[SyntaxKind::ReturnStatement as usize] = 0;
+            slots[SyntaxKind::SatisfiesExpression as usize] = 0;
+            slots[SyntaxKind::SpreadAssignment as usize] = 0;
+            slots[SyntaxKind::SpreadElement as usize] = 0;
+            slots[SyntaxKind::SwitchStatement as usize] = 0;
+            slots[SyntaxKind::TemplateSpan as usize] = 0;
+            slots[SyntaxKind::ThrowStatement as usize] = 0;
+            slots[SyntaxKind::TypeOfExpression as usize] = 0;
+            slots[SyntaxKind::VoidExpression as usize] = 0;
+            slots[SyntaxKind::WithStatement as usize] = 0;
+            slots[SyntaxKind::DoStatement as usize] = 1;
+            slots[SyntaxKind::ExportAssignment as usize] = 1;
+            slots[SyntaxKind::ExpressionWithTypeArguments as usize] = 1;
+            slots[SyntaxKind::JsxExpression as usize] = 1;
+            slots[SyntaxKind::PropertyAccessExpression as usize] = 1;
+            slots[SyntaxKind::TypeAssertionExpression as usize] = 1;
+            slots[SyntaxKind::WhileStatement as usize] = 1;
+            slots[SyntaxKind::YieldExpression as usize] = 1;
+            slots[SyntaxKind::ForInStatement as usize] = 2;
+            slots[SyntaxKind::ForOfStatement as usize] = 2;
+            slots[SyntaxKind::TypeParameter as usize] = 4;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeId::from_position(self.slot(index))
     }
 
@@ -11488,18 +11501,26 @@ impl Node {
     /// The `initializer` field of a kind that has one, read from its slot.
     #[inline]
     pub fn initializer_field(&self) -> Option<NodeId> {
-        let index = match self.kind {
-            SyntaxKind::EnumMember
-            | SyntaxKind::ForInStatement
-            | SyntaxKind::ForOfStatement
-            | SyntaxKind::JsxAttribute
-            | SyntaxKind::PropertyAssignment => 1,
-            SyntaxKind::PropertyDeclaration | SyntaxKind::VariableDeclaration => 2,
-            SyntaxKind::BindingElement | SyntaxKind::ForStatement => 3,
-            SyntaxKind::PropertySignature => 4,
-            SyntaxKind::Parameter => 5,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::EnumMember as usize] = 1;
+            slots[SyntaxKind::ForInStatement as usize] = 1;
+            slots[SyntaxKind::ForOfStatement as usize] = 1;
+            slots[SyntaxKind::JsxAttribute as usize] = 1;
+            slots[SyntaxKind::PropertyAssignment as usize] = 1;
+            slots[SyntaxKind::PropertyDeclaration as usize] = 2;
+            slots[SyntaxKind::VariableDeclaration as usize] = 2;
+            slots[SyntaxKind::BindingElement as usize] = 3;
+            slots[SyntaxKind::ForStatement as usize] = 3;
+            slots[SyntaxKind::PropertySignature as usize] = 4;
+            slots[SyntaxKind::Parameter as usize] = 5;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeId::from_position(self.slot(index))
     }
 
@@ -11556,39 +11577,46 @@ impl Node {
     /// The `modifiers` field of a kind that has one, read from its slot.
     #[inline]
     pub fn modifiers_field(&self) -> Option<NodeArrayId> {
-        let index = match self.kind {
-            SyntaxKind::ExportAssignment
-            | SyntaxKind::MissingDeclaration
-            | SyntaxKind::VariableStatement => 0,
-            SyntaxKind::ClassStaticBlockDeclaration
-            | SyntaxKind::EnumDeclaration
-            | SyntaxKind::ImportEqualsDeclaration
-            | SyntaxKind::InterfaceDeclaration
-            | SyntaxKind::ModuleDeclaration
-            | SyntaxKind::NamespaceExportDeclaration
-            | SyntaxKind::Parameter
-            | SyntaxKind::PropertyDeclaration
-            | SyntaxKind::TypeAliasDeclaration => 1,
-            SyntaxKind::Constructor
-            | SyntaxKind::ConstructorType
-            | SyntaxKind::FunctionExpression
-            | SyntaxKind::IndexSignature
-            | SyntaxKind::PropertyAssignment => 2,
-            SyntaxKind::ExportDeclaration
-            | SyntaxKind::FunctionType
-            | SyntaxKind::ImportDeclaration
-            | SyntaxKind::PropertySignature
-            | SyntaxKind::ShorthandPropertyAssignment
-            | SyntaxKind::TypeParameter => 3,
-            SyntaxKind::ClassDeclaration | SyntaxKind::ClassExpression => 4,
-            SyntaxKind::ArrowFunction
-            | SyntaxKind::GetAccessor
-            | SyntaxKind::MethodSignature
-            | SyntaxKind::SetAccessor => 5,
-            SyntaxKind::FunctionDeclaration => 6,
-            SyntaxKind::MethodDeclaration => 8,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::ExportAssignment as usize] = 0;
+            slots[SyntaxKind::MissingDeclaration as usize] = 0;
+            slots[SyntaxKind::VariableStatement as usize] = 0;
+            slots[SyntaxKind::ClassStaticBlockDeclaration as usize] = 1;
+            slots[SyntaxKind::EnumDeclaration as usize] = 1;
+            slots[SyntaxKind::ImportEqualsDeclaration as usize] = 1;
+            slots[SyntaxKind::InterfaceDeclaration as usize] = 1;
+            slots[SyntaxKind::ModuleDeclaration as usize] = 1;
+            slots[SyntaxKind::NamespaceExportDeclaration as usize] = 1;
+            slots[SyntaxKind::Parameter as usize] = 1;
+            slots[SyntaxKind::PropertyDeclaration as usize] = 1;
+            slots[SyntaxKind::TypeAliasDeclaration as usize] = 1;
+            slots[SyntaxKind::Constructor as usize] = 2;
+            slots[SyntaxKind::ConstructorType as usize] = 2;
+            slots[SyntaxKind::FunctionExpression as usize] = 2;
+            slots[SyntaxKind::IndexSignature as usize] = 2;
+            slots[SyntaxKind::PropertyAssignment as usize] = 2;
+            slots[SyntaxKind::ExportDeclaration as usize] = 3;
+            slots[SyntaxKind::FunctionType as usize] = 3;
+            slots[SyntaxKind::ImportDeclaration as usize] = 3;
+            slots[SyntaxKind::PropertySignature as usize] = 3;
+            slots[SyntaxKind::ShorthandPropertyAssignment as usize] = 3;
+            slots[SyntaxKind::TypeParameter as usize] = 3;
+            slots[SyntaxKind::ClassDeclaration as usize] = 4;
+            slots[SyntaxKind::ClassExpression as usize] = 4;
+            slots[SyntaxKind::ArrowFunction as usize] = 5;
+            slots[SyntaxKind::GetAccessor as usize] = 5;
+            slots[SyntaxKind::MethodSignature as usize] = 5;
+            slots[SyntaxKind::SetAccessor as usize] = 5;
+            slots[SyntaxKind::FunctionDeclaration as usize] = 6;
+            slots[SyntaxKind::MethodDeclaration as usize] = 8;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeArrayId::from_position(self.slot(index))
     }
 
@@ -11606,53 +11634,60 @@ impl Node {
     /// The `name` field of a kind that has one, read from its slot.
     #[inline]
     pub fn name_field(&self) -> Option<NodeId> {
-        let index = match self.kind {
-            SyntaxKind::BindingElement
-            | SyntaxKind::ClassDeclaration
-            | SyntaxKind::ClassExpression
-            | SyntaxKind::EnumDeclaration
-            | SyntaxKind::EnumMember
-            | SyntaxKind::ExportSpecifier
-            | SyntaxKind::FunctionDeclaration
-            | SyntaxKind::GetAccessor
-            | SyntaxKind::ImportAttribute
-            | SyntaxKind::ImportClause
-            | SyntaxKind::ImportEqualsDeclaration
-            | SyntaxKind::ImportSpecifier
-            | SyntaxKind::InterfaceDeclaration
-            | SyntaxKind::JSDocFunctionType
-            | SyntaxKind::JSDocLink
-            | SyntaxKind::JSDocLinkCode
-            | SyntaxKind::JSDocLinkPlain
-            | SyntaxKind::JSDocNameReference
-            | SyntaxKind::JsxAttribute
-            | SyntaxKind::JsxNamespacedName
-            | SyntaxKind::MetaProperty
-            | SyntaxKind::MethodDeclaration
-            | SyntaxKind::MethodSignature
-            | SyntaxKind::ModuleDeclaration
-            | SyntaxKind::NamedTupleMember
-            | SyntaxKind::NamespaceExport
-            | SyntaxKind::NamespaceExportDeclaration
-            | SyntaxKind::NamespaceImport
-            | SyntaxKind::Parameter
-            | SyntaxKind::PropertyAccessExpression
-            | SyntaxKind::PropertyAssignment
-            | SyntaxKind::PropertyDeclaration
-            | SyntaxKind::PropertySignature
-            | SyntaxKind::SetAccessor
-            | SyntaxKind::ShorthandPropertyAssignment
-            | SyntaxKind::TypeAliasDeclaration
-            | SyntaxKind::TypeParameter
-            | SyntaxKind::VariableDeclaration => 0,
-            SyntaxKind::JSDocCallbackTag
-            | SyntaxKind::JSDocParameterTag
-            | SyntaxKind::JSDocPropertyTag
-            | SyntaxKind::JSDocSeeTag
-            | SyntaxKind::JSDocTypedefTag => 1,
-            SyntaxKind::Constructor | SyntaxKind::FunctionExpression => 3,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::BindingElement as usize] = 0;
+            slots[SyntaxKind::ClassDeclaration as usize] = 0;
+            slots[SyntaxKind::ClassExpression as usize] = 0;
+            slots[SyntaxKind::EnumDeclaration as usize] = 0;
+            slots[SyntaxKind::EnumMember as usize] = 0;
+            slots[SyntaxKind::ExportSpecifier as usize] = 0;
+            slots[SyntaxKind::FunctionDeclaration as usize] = 0;
+            slots[SyntaxKind::GetAccessor as usize] = 0;
+            slots[SyntaxKind::ImportAttribute as usize] = 0;
+            slots[SyntaxKind::ImportClause as usize] = 0;
+            slots[SyntaxKind::ImportEqualsDeclaration as usize] = 0;
+            slots[SyntaxKind::ImportSpecifier as usize] = 0;
+            slots[SyntaxKind::InterfaceDeclaration as usize] = 0;
+            slots[SyntaxKind::JSDocFunctionType as usize] = 0;
+            slots[SyntaxKind::JSDocLink as usize] = 0;
+            slots[SyntaxKind::JSDocLinkCode as usize] = 0;
+            slots[SyntaxKind::JSDocLinkPlain as usize] = 0;
+            slots[SyntaxKind::JSDocNameReference as usize] = 0;
+            slots[SyntaxKind::JsxAttribute as usize] = 0;
+            slots[SyntaxKind::JsxNamespacedName as usize] = 0;
+            slots[SyntaxKind::MetaProperty as usize] = 0;
+            slots[SyntaxKind::MethodDeclaration as usize] = 0;
+            slots[SyntaxKind::MethodSignature as usize] = 0;
+            slots[SyntaxKind::ModuleDeclaration as usize] = 0;
+            slots[SyntaxKind::NamedTupleMember as usize] = 0;
+            slots[SyntaxKind::NamespaceExport as usize] = 0;
+            slots[SyntaxKind::NamespaceExportDeclaration as usize] = 0;
+            slots[SyntaxKind::NamespaceImport as usize] = 0;
+            slots[SyntaxKind::Parameter as usize] = 0;
+            slots[SyntaxKind::PropertyAccessExpression as usize] = 0;
+            slots[SyntaxKind::PropertyAssignment as usize] = 0;
+            slots[SyntaxKind::PropertyDeclaration as usize] = 0;
+            slots[SyntaxKind::PropertySignature as usize] = 0;
+            slots[SyntaxKind::SetAccessor as usize] = 0;
+            slots[SyntaxKind::ShorthandPropertyAssignment as usize] = 0;
+            slots[SyntaxKind::TypeAliasDeclaration as usize] = 0;
+            slots[SyntaxKind::TypeParameter as usize] = 0;
+            slots[SyntaxKind::VariableDeclaration as usize] = 0;
+            slots[SyntaxKind::JSDocCallbackTag as usize] = 1;
+            slots[SyntaxKind::JSDocParameterTag as usize] = 1;
+            slots[SyntaxKind::JSDocPropertyTag as usize] = 1;
+            slots[SyntaxKind::JSDocSeeTag as usize] = 1;
+            slots[SyntaxKind::JSDocTypedefTag as usize] = 1;
+            slots[SyntaxKind::Constructor as usize] = 3;
+            slots[SyntaxKind::FunctionExpression as usize] = 3;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeId::from_position(self.slot(index))
     }
 
@@ -11709,64 +11744,77 @@ impl Node {
     /// The `question_token` field of a kind that has one, read from its slot.
     #[inline]
     pub fn question_token_field(&self) -> Option<NodeId> {
-        let index = match self.kind {
-            SyntaxKind::ConditionalExpression
-            | SyntaxKind::NamedTupleMember
-            | SyntaxKind::PropertySignature => 1,
-            SyntaxKind::PropertyAssignment | SyntaxKind::PropertyDeclaration => 3,
-            SyntaxKind::MethodSignature
-            | SyntaxKind::Parameter
-            | SyntaxKind::ShorthandPropertyAssignment => 4,
-            SyntaxKind::MappedType => 5,
-            SyntaxKind::MethodDeclaration => 6,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::ConditionalExpression as usize] = 1;
+            slots[SyntaxKind::NamedTupleMember as usize] = 1;
+            slots[SyntaxKind::PropertySignature as usize] = 1;
+            slots[SyntaxKind::PropertyAssignment as usize] = 3;
+            slots[SyntaxKind::PropertyDeclaration as usize] = 3;
+            slots[SyntaxKind::MethodSignature as usize] = 4;
+            slots[SyntaxKind::Parameter as usize] = 4;
+            slots[SyntaxKind::ShorthandPropertyAssignment as usize] = 4;
+            slots[SyntaxKind::MappedType as usize] = 5;
+            slots[SyntaxKind::MethodDeclaration as usize] = 6;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeId::from_position(self.slot(index))
     }
 
     /// The `type` field of a kind that has one, read from its slot.
     #[inline]
     pub fn type_field(&self) -> Option<NodeId> {
-        let index = match self.kind {
-            SyntaxKind::JSDocNamepathType
-            | SyntaxKind::JSDocNonNullableType
-            | SyntaxKind::JSDocNullableType
-            | SyntaxKind::JSDocOptionalType
-            | SyntaxKind::JSDocTypeExpression
-            | SyntaxKind::JSDocVariadicType
-            | SyntaxKind::OptionalType
-            | SyntaxKind::ParenthesizedType
-            | SyntaxKind::RestType
-            | SyntaxKind::TemplateLiteralTypeSpan
-            | SyntaxKind::TypeAssertionExpression
-            | SyntaxKind::TypeOperator => 0,
-            SyntaxKind::AsExpression
-            | SyntaxKind::ConstructorType
-            | SyntaxKind::IndexSignature
-            | SyntaxKind::MappedType
-            | SyntaxKind::SatisfiesExpression
-            | SyntaxKind::VariableDeclaration => 1,
-            SyntaxKind::CallSignature
-            | SyntaxKind::ConstructSignature
-            | SyntaxKind::FunctionDeclaration
-            | SyntaxKind::FunctionType
-            | SyntaxKind::JSDocSignature
-            | SyntaxKind::MethodSignature
-            | SyntaxKind::NamedTupleMember
-            | SyntaxKind::Parameter
-            | SyntaxKind::PropertySignature
-            | SyntaxKind::TypeAliasDeclaration
-            | SyntaxKind::TypePredicate => 2,
-            SyntaxKind::JSDocFunctionType => 3,
-            SyntaxKind::ArrowFunction
-            | SyntaxKind::GetAccessor
-            | SyntaxKind::MethodDeclaration
-            | SyntaxKind::SetAccessor => 4,
-            SyntaxKind::Constructor
-            | SyntaxKind::FunctionExpression
-            | SyntaxKind::PropertyDeclaration => 5,
-            _ => return None,
+        const SLOTS: [u8; SyntaxKind::Count as usize + 1] = {
+            let mut slots = [u8::MAX; SyntaxKind::Count as usize + 1];
+            slots[SyntaxKind::JSDocNamepathType as usize] = 0;
+            slots[SyntaxKind::JSDocNonNullableType as usize] = 0;
+            slots[SyntaxKind::JSDocNullableType as usize] = 0;
+            slots[SyntaxKind::JSDocOptionalType as usize] = 0;
+            slots[SyntaxKind::JSDocTypeExpression as usize] = 0;
+            slots[SyntaxKind::JSDocVariadicType as usize] = 0;
+            slots[SyntaxKind::OptionalType as usize] = 0;
+            slots[SyntaxKind::ParenthesizedType as usize] = 0;
+            slots[SyntaxKind::RestType as usize] = 0;
+            slots[SyntaxKind::TemplateLiteralTypeSpan as usize] = 0;
+            slots[SyntaxKind::TypeAssertionExpression as usize] = 0;
+            slots[SyntaxKind::TypeOperator as usize] = 0;
+            slots[SyntaxKind::AsExpression as usize] = 1;
+            slots[SyntaxKind::ConstructorType as usize] = 1;
+            slots[SyntaxKind::IndexSignature as usize] = 1;
+            slots[SyntaxKind::MappedType as usize] = 1;
+            slots[SyntaxKind::SatisfiesExpression as usize] = 1;
+            slots[SyntaxKind::VariableDeclaration as usize] = 1;
+            slots[SyntaxKind::CallSignature as usize] = 2;
+            slots[SyntaxKind::ConstructSignature as usize] = 2;
+            slots[SyntaxKind::FunctionDeclaration as usize] = 2;
+            slots[SyntaxKind::FunctionType as usize] = 2;
+            slots[SyntaxKind::JSDocSignature as usize] = 2;
+            slots[SyntaxKind::MethodSignature as usize] = 2;
+            slots[SyntaxKind::NamedTupleMember as usize] = 2;
+            slots[SyntaxKind::Parameter as usize] = 2;
+            slots[SyntaxKind::PropertySignature as usize] = 2;
+            slots[SyntaxKind::TypeAliasDeclaration as usize] = 2;
+            slots[SyntaxKind::TypePredicate as usize] = 2;
+            slots[SyntaxKind::JSDocFunctionType as usize] = 3;
+            slots[SyntaxKind::ArrowFunction as usize] = 4;
+            slots[SyntaxKind::GetAccessor as usize] = 4;
+            slots[SyntaxKind::MethodDeclaration as usize] = 4;
+            slots[SyntaxKind::SetAccessor as usize] = 4;
+            slots[SyntaxKind::Constructor as usize] = 5;
+            slots[SyntaxKind::FunctionExpression as usize] = 5;
+            slots[SyntaxKind::PropertyDeclaration as usize] = 5;
+            slots
         };
+        let index = SLOTS[self.kind as usize];
+        if index == u8::MAX {
+            return None;
+        }
+        let index = usize::from(index);
         NodeId::from_position(self.slot(index))
     }
 

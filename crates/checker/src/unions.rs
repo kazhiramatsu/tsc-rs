@@ -371,6 +371,27 @@ impl<'a> CheckerState<'a> {
         Ok(())
     }
 
+    /// Group patterns with fixed prefixes by their first two UTF-16
+    /// units. These are necessary for the end test below, even when only
+    /// half a surrogate pair is fixed. Each bucket keeps the original
+    /// order of all possible matches. A short prefix or a string mapping
+    /// keeps the full ordered scan.
+    fn template_prefix_groups(
+        &self,
+        templates: &[TypeId],
+    ) -> Option<rustc_hash::FxHashMap<[u16; 2], Vec<TypeId>>> {
+        let mut groups = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+        for &template in templates {
+            let TypeData::TemplateLiteral(id) = self.tables.type_of(template).data else {
+                return None;
+            };
+            let first = &self.tables.template_literal(id).texts[0];
+            let key = *first.units().first_chunk::<2>()?;
+            groups.entry(key).or_default().push(template);
+        }
+        Some(groups)
+    }
+
     fn remove_string_literals_matched_by_template_literals(
         &mut self,
         types: &mut Vec<TypeId>,
@@ -383,6 +404,12 @@ impl<'a> CheckerState<'a> {
         if templates.is_empty() {
             return Ok(());
         }
+        // Amortize the index only across a large cross product.
+        let groups = if templates.len() >= 16 && types.len() - templates.len() >= 16 {
+            self.template_prefix_groups(&templates)
+        } else {
+            None
+        };
         let mut i = types.len();
         while i > 0 {
             i -= 1;
@@ -394,8 +421,24 @@ impl<'a> CheckerState<'a> {
             {
                 continue;
             }
+            let candidates = if let Some(groups) = &groups {
+                let Some(tsc_types::LiteralValue::String(value)) = self.tables.literal_value(t)
+                else {
+                    unreachable!("string-literal flag implies string payload");
+                };
+                let mut units = value.code_units();
+                let (Some(a), Some(b)) = (units.next(), units.next()) else {
+                    continue;
+                };
+                let Some(bucket) = groups.get(&[a, b]) else {
+                    continue;
+                };
+                bucket
+            } else {
+                &templates
+            };
             let mut matched = false;
-            for &template in &templates {
+            for &template in candidates {
                 if self
                     .tables
                     .flags_of(template)

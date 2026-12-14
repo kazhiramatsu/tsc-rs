@@ -894,17 +894,21 @@ impl<'a> BinderWorker<'a> {
         let sym = self.symbols.symbol_mut(symbol);
         sym.flags |= symbol_flags;
         self.node_symbol.insert(node, symbol);
-        // appendIfUnique
-        if !self.symbols.symbol(symbol).declarations().contains(&node) {
-            self.symbols.push_declaration(symbol, node);
-        }
-        let sym = self.symbols.symbol_mut(symbol);
-        if sym.extras().const_enum_only_module == Some(true)
-            && sym
+        // appendIfUnique. For a new symbol the list is empty and
+        // const_enum_only_module cannot be set. Keep the same record
+        // borrowed across the node map write and the first append.
+        if !sym.try_add_first_declaration(node) {
+            if !sym.declarations().contains(&node) {
+                self.symbols.push_declaration(symbol, node);
+            }
+            let sym = self.symbols.symbol_mut(symbol);
+            if sym
                 .flags
                 .intersects(SymbolFlags::FUNCTION | SymbolFlags::CLASS | SymbolFlags::REGULAR_ENUM)
-        {
-            sym.extras_mut().const_enum_only_module = Some(false);
+                && sym.extras().const_enum_only_module == Some(true)
+            {
+                sym.extras_mut().const_enum_only_module = Some(false);
+            }
         }
         if symbol_flags.intersects(SymbolFlags::VALUE) {
             self.set_value_declaration(symbol, node);
